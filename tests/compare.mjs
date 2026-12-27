@@ -95,6 +95,16 @@ try {
             layoutCount++;
         }
     }
+    // 多层、连续转弯、长间隔、沙子占用安全槽位，比较坐标覆盖后的顺序和支撑面。
+    const dense=Array.from({length:30},(_,i)=>Array.from({length:1+i%14},(_,j)=>({
+        tick:4*i+(i>=15?32:0),key:30+j*3,instrument:j%3===0?3:j%16
+    }))).flat();
+    for (const notesPerRow of [2,20,64]) for (const glass of [false,true]) {
+        const options={style:'nbs',notesPerRow,glass,msPerTick:50,signText:'Fixed sign'};
+        const expected=await page.evaluate(({dense,options})=>buildRedstoneLayout(dense,options),{dense,options});
+        assert.deepEqual(core.buildRedstoneLayout(dense,options),expected,JSON.stringify(options));
+        layoutCount++;
+    }
     console.log('红石方块、尺寸与统计完全一致',layoutCount,'组');
     assert.deepEqual(page.errors,[]);
 } finally {

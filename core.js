@@ -1030,39 +1030,23 @@ function buildNbsClassicLayout(notes,opt){
     const notesPerRow=rsNormalizeNotesPerRow(opt.notesPerRow);
     const {byTick,targets,noteCount:inputCount}=groupRedstoneNotes(notes,opt);
     if(!inputCount)return null;
-    const lastTick=targets[targets.length-1];
-    // V.1.3 时间轴（照搬源码 rep 计数）
-    const cols=[];
-    let rep=0;
-    for(let t=0;t<=lastTick;t++){
-        const group=byTick.get(t)||null;
-        rep+=1;
-        if((group&&group.length)||rep===4){cols.push({list:group||[],rep});rep=0;}
-    }
-    if(cols.length===0)return null;
-    // V.1.4 分层
-    const SLOTS_PER_LAYER=4;
-    let maxSim=1;
-    for(const c of cols)maxSim=Math.max(maxSim,c.list.length);
-    const GRAVITY_INS=new Set(['snare']);
-    const isGravityNote=(n)=>n&&GRAVITY_INS.has(RS_INS_JAVA_NAMES[n.ins|0]);
-    let layers=Math.max(1,Math.ceil(maxSim/SLOTS_PER_LAYER));
-    {
-        let needLayers=1;
-        for(const c of cols){
-            const gs=(c.list||[]).filter(isGravityNote).length;
-            if(gs>0)needLayers=Math.max(needLayers,Math.ceil(gs/2));
-        }
-        if(needLayers>layers)layers=needLayers;
-    }
+    // V.1.3 相邻触发点间每 4 个红石 tick 补一列，余下延时放在发声列。
     const perCol=[];
-    let carry=[];
-    for(let i=0;i<cols.length;i++){
-        let list=carry.concat(cols[i].list);
-        carry=[];
-        const cap=layers*SLOTS_PER_LAYER;
-        if(list.length>cap){list=list.slice(0,cap);carry=[];}
-        perCol.push({list,rep:cols[i].rep});
+    let previous=-1;
+    for(const tick of targets){
+        let rep=tick-previous;
+        while(rep>4){perCol.push({list:[],rep:4});rep-=4;}
+        perCol.push({list:byTick.get(tick),rep});
+        previous=tick;
+    }
+    // V.1.4 每层有 4 个槽位，其中 2 个能支撑沙子。列表仅包含本次布局的临时音符。
+    const SLOTS_PER_LAYER=4;
+    const isSand=n=>n&&RS_INS_JAVA_NAMES[n.ins]==='snare';
+    let maxSim=1,layers=1;
+    for(const {list} of perCol){
+        maxSim=Math.max(maxSim,list.length);
+        const sandCount=list.filter(isSand).length;
+        layers=Math.max(layers,Math.ceil(list.length/SLOTS_PER_LAYER),Math.ceil(sandCount/2));
     }
     // V.1.5 沙音挪进安全槽位
     {
@@ -1073,7 +1057,6 @@ function buildNbsClassicLayout(notes,opt){
                 slots.push({ci,L,k,note:list[L*SLOTS_PER_LAYER+k]||null});
             }
         }
-        const isSand=(n)=>n&&GRAVITY_INS.has(RS_INS_JAVA_NAMES[n.ins|0]);
         const safe=(s)=>s.k<2;
         const bad=slots.filter((s)=>isSand(s.note)&&!safe(s));
         if(bad.length){
@@ -1137,7 +1120,6 @@ function buildNbsClassicLayout(notes,opt){
     }
     // V.1.8 主循环（照搬源码 layout>=2 分支）
     let xx=1, yy=wid-7, dir=-1;
-    let noteCount=0;
     const stepTime=[];
     for(let a=0;a<perCol.length;a++){
         const col=perCol[a];
@@ -1165,7 +1147,6 @@ function buildNbsClassicLayout(notes,opt){
                 const p=pos[k];
                 nb(p.a,p.b,p.c,'noteblock',{ins:n.ins,note:n.note,step:a});
                 nb(p.a,p.b,p.c-1,'instrument',{ins:n.ins,step:a});
-                noteCount++;
             }
         }
         stepTime.push(a);
@@ -1190,107 +1171,56 @@ function buildNbsClassicLayout(notes,opt){
             xx+=RS_NBS_LAYER_H;
         }
     }
-    // V.1.9 按钮附着面
-    {
-        const cell=new Map();
-        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
-        const solidAt=(x,y,z)=>{
-            const t=cell.get(x+','+y+','+z);
-            if(!t)return false;
-            return t.t==='solid'||t.t==='noteblock'||t.t==='instrument'||t.t==='glass'||t.t==='wool';
-        };
-        const WALLS=[
-            ['east',-1,0,0],['west',1,0,0],
-            ['south',0,0,-1],['north',0,0,1]
-        ];
-        for(const b of blocks){
-            if(b.t!=='button')continue;
-            if(b.face)continue;
-            let done=false;
-            for(const [f,dx,dy,dz] of WALLS){
-                if(solidAt(b.x+dx,b.y+dy,b.z+dz)){b.face='wall';b.facing=f;done=true;break;}
-            }
-            if(!done&&solidAt(b.x,b.y-1,b.z)){b.face='floor';b.facing='north';done=true;}
-            if(!done&&solidAt(b.x,b.y+1,b.z)){b.face='ceiling';b.facing='north';done=true;}
-        }
-    }
-    // V.1.10 给悬空的红石粉补支撑
-    {
-        const cell=new Map();
-        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
-        const add=[];
-        for(const b of blocks){
-            if(b.t!=='wire')continue;
-            const k=b.x+','+(b.y-1)+','+b.z;
-            if(cell.has(k)||b.y-1<0)continue;
-            add.push({x:b.x,y:b.y-1,z:b.z});
-        }
-        for(const p of add){
-            const rec={x:p.x,y:p.y,z:p.z,t:'solid',row:0,part:'body',block:supportBlock};
-            blocks.push(rec);
-            cell.set(p.x+','+p.y+','+p.z,rec);
-        }
-    }
-    // V.1.11 支撑补齐后复检按钮附着面（幂等）
-    {
-        const cell=new Map();
-        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
-        const solidAt=(x,y,z)=>{
-            const t=cell.get(x+','+y+','+z);
-            if(!t)return false;
-            return t.t==='solid'||t.t==='noteblock'||t.t==='instrument'||t.t==='glass'||t.t==='wool';
-        };
-        const WALLS=[
-            ['east',-1,0,0],['west',1,0,0],
-            ['south',0,0,-1],['north',0,0,1]
-        ];
-        for(const b of blocks){
-            if(b.t!=='button')continue;
-            if(b.face)continue;
-            let done=false;
-            for(const [f,dx,dy,dz] of WALLS){
-                if(solidAt(b.x+dx,b.y+dy,b.z+dz)){b.face='wall';b.facing=f;done=true;break;}
-            }
-            if(!done&&solidAt(b.x,b.y-1,b.z)){b.face='floor';b.facing='north';done=true;}
-            if(!done&&solidAt(b.x,b.y+1,b.z)){b.face='ceiling';b.facing='north';done=true;}
-        }
-    }
-    // V.1.12 最底层整层填充
-    {
-        const cell=new Map();
-        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
-        let mx=0,mz=0;
-        for(const b of blocks){
-            if(b.x>mx)mx=b.x;
-            if(b.z>mz)mz=b.z;
-        }
-        for(let x=0;x<=mx;x++)for(let z=0;z<=mz;z++){
-            const k=x+',0,'+z;
-            if(cell.has(k))continue;
-            const rec={x,y:0,z,t:'solid',row:0,part:'body',block:supportBlock};
-            blocks.push(rec);
-            cell.set(k,rec);
-        }
-    }
-    // V.1.13 去重（后写覆盖先写，等同 Map 语义）
-    {
-        const byCell=new Map();
-        for(const b of blocks)byCell.set(b.x+','+b.y+','+b.z,b);
-        blocks.length=0;
-        for(const b of byCell.values())blocks.push(b);
-    }
-    // V.1.14 归一
-    let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9;
+    // V.1.9 按钮、支撑与底层共用一份坐标表。坐标冲突时后写覆盖，保留首次插入顺序。
+    const cells=new Map(),buttons=[];
+    const coord=(x,y,z)=>x+','+y+','+z;
+    let floorX=0,floorZ=0;
     for(const b of blocks){
+        cells.set(coord(b.x,b.y,b.z),b);
+        if(b.t==='button')buttons.push(b);
+        floorX=Math.max(floorX,b.x);
+        floorZ=Math.max(floorZ,b.z);
+    }
+    function attachButtons(){
+        const solidAt=(x,y,z)=>{
+            const t=cells.get(coord(x,y,z))?.t;
+            return t==='solid'||t==='noteblock'||t==='instrument'||t==='glass'||t==='wool';
+        };
+        const walls=[['east',-1,0],['west',1,0],['south',0,-1],['north',0,1]];
+        for(const b of buttons){
+            if(b.face)continue;
+            for(const [f,dx,dz] of walls){
+                if(solidAt(b.x+dx,b.y,b.z+dz)){b.face='wall';b.facing=f;break;}
+            }
+            if(!b.face&&solidAt(b.x,b.y-1,b.z)){b.face='floor';b.facing='north';}
+            if(!b.face&&solidAt(b.x,b.y+1,b.z)){b.face='ceiling';b.facing='north';}
+        }
+    }
+    function fillSupport(x,y,z){
+        const key=coord(x,y,z);
+        if(!cells.has(key))cells.set(key,{x,y,z,t:'solid',row:0,part:'body',block:supportBlock});
+    }
+    // 沿用原来的附着优先级，补支撑后只复检还没有附着面的按钮。
+    attachButtons();
+    for(const b of blocks)if(b.t==='wire'&&b.y>0)fillSupport(b.x,b.y-1,b.z);
+    attachButtons();
+    for(let x=0;x<=floorX;x++)for(let z=0;z<=floorZ;z++)fillSupport(x,0,z);
+
+    // V.1.10 按去重后的方块计算范围和实际数量。
+    blocks.length=0;
+    let noteCount=0,dustCells=0,repeaters=0;
+    let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9;
+    for(const b of cells.values()){
+        blocks.push(b);
         if(b.x<minX)minX=b.x;if(b.x>maxX)maxX=b.x;
         if(b.y<minY)minY=b.y;if(b.y>maxY)maxY=b.y;
         if(b.z<minZ)minZ=b.z;if(b.z>maxZ)maxZ=b.z;
+        if(b.t==='noteblock')noteCount++;
+        else if(b.t==='wire')dustCells++;
+        else if(b.t==='repeater')repeaters++;
     }
-    noteCount=blocks.reduce((n,b)=>n+(b.t==='noteblock'?1:0),0);
     for(const b of blocks){b.x-=minX;b.y-=minY;b.z-=minZ;}
     const size=[maxX-minX+1,maxY-minY+1,maxZ-minZ+1];
-    let dustCells=0;for(const b of blocks)if(b.t==='wire')dustCells++;
-    let repeaters=0;for(const b of blocks)if(b.t==='repeater')repeaters++;
     const btnPos={x:2-minX,y:(hei-1)-minY,z:3-minZ};
     return{
         blocks,size,button:btnPos,style:RS_STYLE_NBS,
