@@ -2453,7 +2453,6 @@ window.addEventListener('DOMContentLoaded',function(){
     }
     if(!apiClient){
         document.getElementById('openPlaylistBtn').disabled=true;
-        renderLatestSongs([]);
         apiSetOnline(false);
     }
     document.getElementById('playBtn').innerHTML=`${ICON_PLAY} ${t("29ab")}`;
@@ -6256,17 +6255,19 @@ function plHookResize(){
     const modal=document.getElementById('playlistModal');
     function onResize(){
         if(modal.classList.contains('hidden'))return;
+        const size=plCalcPageSize();
+        if(size===plLastSize)return;
+        plLastSize=size;
+        apiPages.cancel();
         clearTimeout(plResizeTimer);
-        if(plCalcPageSize()!==plLastSize)apiPages.cancel();
-        plResizeTimer=setTimeout(function(){
-            if(plCalcPageSize()!==plLastSize)apiRenderPage(1);
-        },200);
+        plResizeTimer=setTimeout(function(){apiRenderPage(1);},200);
     }
     window.addEventListener('resize',onResize);
     window.addEventListener('orientationchange',onResize);
 }
 async function apiRenderPage(page){
     if(document.getElementById('playlistModal').classList.contains('hidden'))return;
+    clearTimeout(plResizeTimer);
     const size=plLastSize=plCalcPageSize();
     const params={page,size,query:apiQuery,sort:apiSort,order:apiOrder};
     let cached;
@@ -6282,7 +6283,12 @@ async function apiRenderPage(page){
             apiSetOnline(false);
             return;
         }
-        if(!apiOnline)apiSetOnline(true);
+        if(!apiOnline){
+            // 新的列表已确认服务可用，不再接受较早的探测结果。
+            apiProbe.cancel();
+            apiSetOnline(true);
+            apiRenderRandom();
+        }
         if(page>result.totalPages&&!result.items.length&&result.total){
             return apiRenderPage(result.totalPages);
         }
@@ -6487,27 +6493,28 @@ function apiSetOnline(online,error=null){
     apiLastError=error;
     document.getElementById('apiSortBar').style.display=online||apiDisplayedPage?'flex':'none';
     updatePlaylistSource(online?new URL(apiClient.baseUrl).host:'');
+    if(!online&&!lastLatestSongs)renderLatestSongs([]);
+    apiUpdateUploadBox();
     apiRenderStatus();
+}
+async function apiRenderRandom(){
+    try{
+        renderLatestSongs(await apiProbe.run(signal=>apiClient.random(5,{signal})));
+    }catch(e){
+        if(e.kind==='cancelled')return;
+        if(!lastLatestSongs)renderLatestSongs([]);
+        console.warn(t("e4a8"),e);
+    }
 }
 async function loadPlaylist(){
     try{
         const {count}=await apiProbe.run(signal=>apiClient.health({signal}));
         apiSetOnline(true);
-        if(!count){
-            renderLatestSongs([]);
-            return;
-        }
-        try{
-            renderLatestSongs(await apiProbe.run(signal=>apiClient.random(5,{signal})));
-        }catch(e){
-            if(e.kind==='cancelled')return;
-            if(!lastLatestSongs)renderLatestSongs([]);
-            console.warn(t("e4a8"),e);
-        }
+        if(count)await apiRenderRandom();
+        else renderLatestSongs([]);
     }catch(e){
         if(e.kind==='cancelled')return;
         apiSetOnline(false,e);
-        if(!lastLatestSongs)renderLatestSongs([]);
         showToast(t("42b8")+apiErrorMessage(e),'error');
     }
 }
@@ -6563,7 +6570,6 @@ function apiStopQuotaCountdown(){
 }
 function apiRenderStatus(){
     if(apiOnline===null)return;
-    apiUpdateUploadBox();
     const el=document.getElementById('apiStatus');
     if(!el)return;
     if(apiOnline){

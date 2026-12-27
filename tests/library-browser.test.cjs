@@ -463,6 +463,29 @@ for (const file of ['dev.html', 'index.html']) {
         assert.equal(await page.inputValue('#apiUploadLicenseType'), '');
     });
 
+    test(file + ' 新列表已成功时，迟到的旧健康检查不能关闭投稿区', async t => {
+        const health = gate();
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path === '/api/health') {
+                await health.hold();
+                return 'offline';
+            }
+            if (call.path === '/api/upload/quota') return 'offline';
+        });
+        await health.started;
+        await importFile(page);
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', song.name);
+        await page.click('#closePlaylistBtn');
+        health.release();
+        await page.waitForTimeout(100);
+        assert.ok(await page.isVisible('#apiUploadBox'));
+        assert.ok(await page.isHidden('#apiStatus'));
+        await page.waitForSelector('#latestSongs .playlist-item');
+        await page.selectOption('#langSelect', 'en');
+        assert.equal(calls.filter(c => c.path === '/api/upload/quota').length, 1);
+    });
+
     test(file + ' 健康检查超时前本地流程已经可用，分享请求晚到不能应用旧参数', async t => {
         const health = gate(), sharing = gate();
         const { page } = await open(t, file, async call => {
