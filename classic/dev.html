@@ -782,9 +782,6 @@ const ICON_ERROR=`<svg viewBox="0 0 24 24" width="14" height="14" fill="currentC
 const ICON_CHECK=`<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" style="vertical-align:middle"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>`;
 // A.3 多语言
 const I18N_SUPPORTED=['en','zh-CN','zh-TW','ja'];
-// A.3.1 载荷解码（音色样本与字库共用）
-// E.2 Base91 字符表与解码
-// E.3 LZ77 解压
 // A.3.2 四语言字库：JSON 文本经 LZ77 + base91 压缩后内嵌，首次使用时解码
 let I18N=null;
 function i18nDict(){
@@ -1123,7 +1120,6 @@ function reportError(msg,opts){
     }
     showToast((o.prefix||'')+(o.toast!=null?o.toast:text),'error');
 }
-// E.4 音色样本加载
 // E.5 赞助二维码
 (function(){
     const img=document.getElementById('sponsorQr');
@@ -1136,8 +1132,6 @@ function reportError(msg,opts){
     }
 })();
 // F 预览播放器
-// F.1 播放器状态与音频链
-// F.2 合成音符播放
 // F.3 预览索引与高亮
 function buildPreviewIndexes(notes,chainCmds){
     previewNotesByTick=indexNotesByTick(notes);
@@ -1279,7 +1273,7 @@ function updateSpeed(){
     }else previewSpeed=newSpeed;
 }
 // G 工具函数
-// G.3 HTML 转义与复制
+// G.3 文本复制
 function copyToClipboard(text,btn,block){
     const done=()=>{
         // 写入剪贴板期间可能已经改名或换曲，旧请求不能标记新指令。
@@ -1462,7 +1456,6 @@ function applyCompiledCommands(result,newSong){
     }
 }
 // I 文件处理
-// I.1 当前解析状态
 // I.2 本地、曲库和重新对齐共用导入流程，文案仅在页面层生成。
 function displaySongName(fileType,songName){
     if(fileType==='midi')return t("d89f");
@@ -2661,7 +2654,7 @@ document.getElementById('importNextBtn').addEventListener('click',()=>{
     else importSeq=0;
     updateImportNav();
 });
-// Q.1 Java 版结构生成
+// Q.1 命令方块布局与界面提示
 function currentBlockLayout(){
     const v=(typeof WIZ==='object'&&WIZ)?WIZ.layout:'';
     return (v==='vertical'||v==='horizontal')?v:'default';

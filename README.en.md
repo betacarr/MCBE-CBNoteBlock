@@ -259,6 +259,8 @@ Download either [Studio](index.html) or the [classic interface](classic/index.ht
 
 Edit [Studio](dev.html) or [classic](classic/dev.html) with the repository directories intact. Both use the same [score core](docs/core.md), [library client](docs/library-client.md) and build script. Integrators can load `core.js` or `src/library-client.js` independently. The [HTTP contract](docs/library-api.md) is unchanged.
 
+See the [integration guide](docs/integration.md) for standalone modules, the shared score lifecycle and per-interface builds.
+
 CBND supports ticks 0 through 65,533. An out-of-range note or enabled loop start stops CBND download and submission with an explanation. You can still export Java commands or shorten the score. Files within range keep their original encoding.
 
 ### Browser requirements

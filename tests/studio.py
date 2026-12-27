@@ -1288,7 +1288,7 @@ def check_large_import(browser, filename):
     session.submit()
     assert session.posts == [(dict(name=['B.cbnd'], sourceType=['1'], licenseType=['4']), sample_b)]
     session.close()
-    print(filename, '160000-pulse Java import, playback, text export and new upload passed (mocked)')
+    print(filename, '160000-pulse Java import, playback and text export, CBND overflow blocked, 65534-pulse upload passed (mocked)')
 
 
 def check_java_segments(browser, filename):

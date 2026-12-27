@@ -12,10 +12,11 @@
     "test:classic": "node --test tests/*.test.mjs",
     "test:library": "node --test tests/library-client.test.cjs tests/library-browser.test.cjs",
     "test:studio": "python3 tests/studio.py",
-    "test:integration": "node --test tests/integration.browser.mjs",
+    "test:integration": "node --test tests/composition.mjs tests/integration.browser.mjs",
     "test:upstream": "node tests/compare-mapping.mjs"
   },
   "devDependencies": {
+    "acorn": "8.19.2",
     "playwright-core": "1.64.1",
     "terser": "5.51.4"
   }

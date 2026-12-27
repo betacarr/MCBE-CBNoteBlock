@@ -263,6 +263,8 @@
 
 开发时可选择 [Studio](dev.html) 或[经典界面](classic/dev.html)，并保留相对路径。两种界面共用 [曲谱核心](docs/core.md)、[曲库客户端](docs/library-client.md)和一个构建脚本。仅使用核心或单独接入曲库时，可分别加载 `core.js` 或 `src/library-client.js`。服务器继续遵循[原有 HTTP 契约](docs/library-api.md)。
 
+[开发者接入指南](docs/integration.md)说明如何单独取用界面、核心或曲库客户端，以及如何只构建一种界面。
+
 CBND 可以记录第 0 至 65,533 刻。音符或启用的循环起点超出此范围时，下载 CBND 和投稿都会停止并显示提示。仍可导出 Java 指令或缩短曲谱。合法文件保持原有二进制格式。
 
 ### 浏览器要求
