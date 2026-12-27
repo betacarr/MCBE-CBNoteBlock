@@ -156,6 +156,12 @@ def fixture(count=36, spacing=20):
     return b'MThd' + struct.pack('>IHHH', 6, 0, 1, 100) + b'MTrk' + struct.pack('>I', len(track)) + track
 
 
+def pulses(count):
+    """One Java command group, one synthetic impulse per game tick."""
+    track = bytes((0, 0x90, 60, 90, 10, 0x80, 60, 0)) * count + bytes((0, 0xff, 0x2f, 0))
+    return b'MThd' + struct.pack('>IHHH', 6, 0, 1, 100) + b'MTrk' + struct.pack('>I', len(track)) + track
+
+
 def two_instruments():
     """PPQ 10. The two programs map their keys to one pitch, separated by 11 ticks."""
     track = bytes((0, 0xc0, 0, 0, 0x90, 60, 90, 1, 0x80, 60, 0,
@@ -510,6 +516,16 @@ def check_model_snapshot(browser, filename, fallback):
         page.click('#playBtn')
         page.evaluate('seekToTick(11)')
 
+    def failed_switch(stage, kind, index):
+        page.evaluate('window.oldGeometry=drawn.geo')
+        fail_once(page, stage)
+        drop(page, 'replacement.mid', pulses(12))
+        page.wait_for_function("s=>document.querySelector('.toast.t-error')?.textContent.includes(s)", arg=stage)
+        assert page.is_visible('#refreshModel') and page.is_disabled('#snapshot') and page.is_checked('#follow')
+        assert page.evaluate("originalFileName==='mapping' && previewCurrentTick===11 && drawn.geo===oldGeometry")
+        assert inspect(kind, index)['lit']
+        page.evaluate("document.getElementById('toastStack').replaceChildren()")
+
     assert page.evaluate('lastChainCmds.map(c=>c.ticks)') == [[0], [11]]
     inspect('chain', 1)
     page.click('#displayMenu summary')
@@ -520,6 +536,7 @@ def check_model_snapshot(browser, filename, fallback):
     assert page.is_disabled('#snapshot') and page.evaluate('lastChainCmds.map(c=>c.ticks)') == [[0, 11]]
     locate('chain', 1)
     play(1)
+    failed_switch('studio.prepareView', 'chain', 1)
     # The merged first command must now own both ticks. At tick 1 its next target is 11.
     page.click('#refreshModel')
     page.wait_for_function("!pointAt('chain',1) && pointAt('chain',0)?.lit")
@@ -563,6 +580,7 @@ def check_model_snapshot(browser, filename, fallback):
     page.keyboard.press('Escape')
     page.evaluate('seekToTick(1)')
     locate('noteblock', 11)
+    failed_switch('initWaterfall', 'noteblock', 11)
     page.evaluate('window.oldGeometry=drawn.geo')
     page.click('#refreshModel')
     page.wait_for_function("drawn.geo!==oldGeometry && pointAt('noteblock',11)?.lit")
@@ -1113,7 +1131,7 @@ def fill_draft(page, title):
 class UploadSession:
     """Hold a specific fetch and observe completion of the real click handler without sleeping."""
 
-    def __init__(self, browser, filename):
+    def __init__(self, browser, filename, *, initial=True):
         self.errors, self.checks, self.posts = [], [], []
         self.hold = self.pending = None
         self.check_reply = (200, dict(ok=True, exists=False))
@@ -1129,7 +1147,8 @@ class UploadSession:
         })""")
         self.page.goto(SITE + filename + '?notice=false')
         self.page.wait_for_function('apiOnline===true && !navigator.onLine')
-        self.load('A.mid', 6)
+        if initial:
+            self.load('A.mid', 6)
 
     def serve(self, route, url):
         req = route.request
@@ -1187,6 +1206,232 @@ class UploadSession:
     def close(self):
         assert not self.errors, self.errors
         self.page.close()
+
+
+def text_commands(page):
+    with page.expect_download() as result:
+        page.click('#exportBtn')
+    lines = result.value.path().read_text().splitlines()
+    return result.value.suggested_filename, [line for line in lines if line.startswith('execute ')]
+
+
+def check_large_import(browser, filename):
+    """The filename, playback, Java export and subsequent local upload must all switch to B."""
+    session = UploadSession(browser, filename, initial=False)
+    page = session.page
+    page.set_input_files('#fileInput', dict(name='A.mid', mimeType='audio/midi', buffer=pulses(4)))
+    page.wait_for_function('currentNotes.length===4')
+    page.click('#goalCmd')
+    page.select_option('#targetPlatform', 'java')
+    page.select_option('#structureFormat', 'text')
+    name, lines = text_commands(page)
+    assert name == 'A.txt' and len(lines) == 1 and 'scores={t=0..3}' in lines[0]
+    sample_a = bytes(page.evaluate('Array.from(apiBuildCBNDBytes())'))
+    page.click('#publish')
+    page.wait_for_function('apiRightsLoaded')
+    fill_draft(page, 'A')
+    page.keyboard.press('Escape')
+    data = pulses(160000)
+    assert len(data) == 1280026
+    page.set_input_files('#fileInput', dict(name='B.mid', mimeType='audio/midi', buffer=data))
+    page.wait_for_function("currentNotes.length===160000 || document.querySelector('.toast.t-error')", timeout=20000)
+    name, actual = text_commands(page)
+    assert (name, actual) == ('B.txt', [lines[0].replace('t=0..3', 't=0..159999')]), (
+        name, actual[:1], upload_fields(page), page.text_content('#tickDisplay'), session.errors)
+    assert page.evaluate("""currentFileArrayBuffer.byteLength===1280026 && currentFileType==='midi' &&
+        currentFileOrigin==='local' && originalFileName==='B' && currentNotes.length===160000 &&
+        previewNotes.length===160000 && previewSongLength===160019 && previewCurrentTick===0 &&
+        lastChainCmds[0].ticks.every((tick,i)=>tick===i) && lastChainCmds[0].tickCount===160000 &&
+        previewNotesByTick.get(159999)[0]===previewNotes[159999] && chainCmdByTick.get(159999)[0]===0 &&
+        waterfallAllNotes===previewNotes && waterfallBuckets.has(159999)""")
+    assert page.text_content('#sourceName') == 'B' and page.text_content('#cmd-block-0 pre') == actual[0]
+    assert page.input_value('#fileInput').endswith('B.mid') and not page.locator('.toast.t-error').count()
+    assert upload_fields(page) == ['B', '', '', ''] and not page.text_content('#apiUploadStatus')
+    page.evaluate('seekToTick(159999)')
+    assert page.text_content('#tickDisplay') == 'Tick: 159999 / 160019'
+    page.click('#goalMedia')
+    page.click('#asCbnd')
+    sample_b = download(page, 'B.cbnd')
+    assert len(sample_b) > len(sample_a)
+    page.click('#publish')
+    session.submit()
+    assert not session.checks and not session.posts
+    page.select_option('#apiUploadSourceType', '1')
+    page.select_option('#apiUploadLicenseType', '4')
+    session.submit()
+    assert session.posts == [(dict(name=['B.cbnd'], sourceType=['1'], licenseType=['4']), sample_b)]
+    session.close()
+    print(filename, '160000-pulse Java import, playback, text export and new upload passed (mocked)')
+
+
+def check_java_segments(browser, filename):
+    """Merged, overlapping and sparse groups must keep the exact greedy command boundaries."""
+    errors = []
+    page = offline_page(browser, filename, errors)
+    page.goto(SITE + filename + '?notice=false')
+    ticks = [10 * i + j for i in range(1100) for j in (0, 1, 3)]
+    commands = page.evaluate("""ticks=>{
+        document.getElementById('scoreboardName').value='long.board-12345';
+        const groups=[{key:48,instrument:0,ticks:ticks.slice(0,2000)},
+                      {key:48,instrument:1,ticks:ticks.slice(1800)}];
+        return generateJavaCommands(groups,0,true,false).chainCmds.map(c=>[c.ticks,c.cmd]);
+    }""", ticks)
+
+    def command(segment):
+        start, end = segment[0], segment[-1]
+        span = str(start) if start == end else f'{start}..{end}'
+        text = 'execute as @a[scores={long.board-12345=' + span + '}] at @s'
+        for left, right in zip(segment, segment[1:]):
+            if right > left + 1:
+                text += f' unless score @s long.board-12345 matches {left+1}'
+                if right > left + 2:
+                    text += f'..{right-1}'
+        return text + ' run playsound minecraft:block.note_block.harp record @s ~ ~ ~ 1.00 0.707107'
+
+    assert len(commands) > 1 and [tick for segment, _ in commands for tick in segment] == ticks
+    for i, (segment, text) in enumerate(commands):
+        assert text == command(segment) and len(text) <= 31520
+        if i + 1 < len(commands):
+            assert len(command(segment + commands[i+1][0][:1])) > 31520
+    assert not errors, errors
+    page.close()
+    print(filename, 'Java gap ranges, merged ticks and exact command length boundaries passed')
+
+
+def fail_once(page, function):
+    """Throw after the real calculation to expose writes made before it has finished."""
+    page.evaluate("""name=>{
+        const owner=name.startsWith('studio.')?studio:window;
+        const key=name.split('.').at(-1),original=owner[key];
+        if(typeof original!=='function')throw Error(name);
+        owner[key]=(...args)=>{
+            owner[key]=original;
+            original(...args);
+            throw Error('injected '+name);
+        };
+    }""", function)
+
+
+def check_failed_import(browser, filename):
+    """An exception after parsing may neither replace A nor invalidate its pending upload."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    page.keyboard.press('Escape')
+    page.select_option('#targetPlatform', 'java')
+    page.select_option('#structureFormat', 'text')
+    original = text_commands(page)
+    sample = bytes(page.evaluate('Array.from(apiBuildCBNDBytes())'))
+    page.click('#publish')
+    draft = fill_draft(page, 'A')
+    task, route = session.submit('check')
+    status = page.text_content('#apiUploadStatus')
+    page.keyboard.press('Escape')
+    page.evaluate("""() => {
+        seekToTick(3);
+        importSeq=1;
+        importCopiedSet.add(0);
+        window.scoreRefs=()=>[currentFileArrayBuffer,currentNotes,currentLoop,previewNotes,lastChainCmds,
+            previewNotesByTick,chainCmdByTick,waterfallAllNotes,waterfallBuckets,activeUpload,importCopiedSet];
+        window.oldScore=scoreRefs();
+    }""")
+    for stage in ('generateJavaCommands', 'buildPreviewIndexes', 'ensureAudioChain', 'initWaterfall',
+                  'renderResults', 'studio.prepareView'):
+        fail_once(page, stage)
+        drop(page, 'B.mid', pulses(12))
+        page.wait_for_function("stage=>document.querySelector('.toast.t-error')?.textContent.includes(stage)", arg=stage)
+        actual = text_commands(page)
+        assert actual == original, (actual, upload_fields(page), page.text_content('#tickDisplay'), session.errors)
+        assert page.evaluate("""scoreRefs().every((item,i)=>item===oldScore[i]) && previewCurrentTick===3 &&
+            importSeq===1 && importCopiedSet.has(0) && previewSongLength===30 &&
+            originalFileName==='A' && currentFileType==='midi' && currentFileOrigin==='local' &&
+            !isPlaying && document.querySelector('#fileInput').files[0].name==='A.mid'""")
+        assert page.text_content('#sourceName') == 'A' and 'B.mid' not in page.text_content('#recentSongs')
+        assert page.text_content('#cmd-block-0 pre') == original[1][0]
+        assert upload_fields(page) == draft and page.text_content('#apiUploadStatus') == status
+        assert page.is_disabled('#apiUploadBtn') and not session.posts and not session.errors
+        page.evaluate("document.getElementById('toastStack').replaceChildren()")
+    route.fulfill(json=dict(ok=True, exists=False), headers=CORS)
+    session.wait(task)
+    assert session.posts == [(dict(name=['Title-A.cbnd'], sourceType=['2'], licenseType=['3'],
+                                   source=['credit-A']), sample)]
+    assert page.is_enabled('#apiUploadBtn') and '9876' in page.text_content('#apiUploadStatus')
+    session.close()
+    print(filename, 'failed generation and preview indexing preserve score, export and active upload passed (mocked)')
+
+
+def check_import_recovery(browser, filename):
+    """Exercise first import, stale reads, MIDI realignment and recent files with a loop."""
+    session = UploadSession(browser, filename, initial=False)
+    page = session.page
+
+    def error():
+        page.wait_for_selector('.toast.t-error')
+        page.evaluate("document.getElementById('toastStack').replaceChildren()")
+        assert not session.errors, session.errors
+
+    fail_once(page, 'generateCommands')
+    drop(page, 'first.mid', pulses(4))
+    error()
+    assert page.evaluate('!currentFileArrayBuffer && !currentNotes.length && !lastChainCmds.length')
+    assert not page.input_value('#fileInput') and page.is_disabled('#playBtn') and page.is_hidden('#resultBar')
+    session.load('A.mid', 36)
+    draft = fill_draft(page, 'A')
+    page.keyboard.press('Escape')
+    for name in ('broken.mid', 'unsupported.txt', 'unreadable.mid'):
+        if name == 'unreadable.mid':
+            page.evaluate("""() => {
+                const read=File.prototype.arrayBuffer;
+                File.prototype.arrayBuffer=function(){
+                    File.prototype.arrayBuffer=read;
+                    return Promise.reject(Error('read failed'));
+                };
+            }""")
+        drop(page, name, b'bad')
+        error()
+        assert page.input_value('#fileInput').endswith('A.mid') and upload_fields(page) == draft
+
+    # A late read must not revive a superseded choice, even if the newer selection failed.
+    page.evaluate("""() => {
+        const read=File.prototype.arrayBuffer;
+        File.prototype.arrayBuffer=function(){
+            File.prototype.arrayBuffer=read;
+            return new Promise(resolve=>{window.finishRead=async()=>resolve(await read.call(this));});
+        };
+    }""")
+    drop(page, 'late.mid', pulses(10))
+    drop(page, 'unsupported.txt', b'bad')
+    error()
+    page.evaluate('finishRead()')
+    page.click('#playBtn')
+    page.wait_for_function('isPlaying && previewCurrentTick>0')
+    page.evaluate('window.startTime=playbackStartTime')
+    fail_once(page, 'generateCommands')
+    page.click('#enableSnap')
+    error()
+    assert page.is_checked('#enableSnap') and page.input_value('#fileInput').endswith('A.mid')
+    assert page.evaluate("isPlaying && playbackStartTime===startTime && originalFileName==='A' && currentNotes.length===36")
+    assert upload_fields(page) == draft
+    page.click('#stopBtn')
+
+    loop = bytes(page.evaluate("""Array.from(exportToCBND(lastChainCmds,12,
+        {enabled:true,startTick:2,totalLoops:3,songLength:previewSongLength}))"""))
+    drop(page, 'loop.cbnd', loop)
+    page.wait_for_function("currentFileType==='cbnd'")
+    page.select_option('#targetPlatform', 'java')
+    page.click('#publish')
+    draft = fill_draft(page, 'loop')
+    page.keyboard.press('Escape')
+    fail_once(page, 'generateJavaCommands')
+    page.select_option('#recentSongs', label='A.mid')
+    error()
+    assert page.evaluate("""originalFileName==='loop' && currentLoop.startTick===2 && previewTimePerTick===1000/12 &&
+        lastChainCmds.at(-1).isLoop && lastChainCmds.at(-1).totalLoops===3""")
+    assert page.input_value('#fileInput').endswith('loop.cbnd') and upload_fields(page) == draft
+    page.select_option('#recentSongs', label='A.mid')
+    assert page.evaluate("!currentLoop && !lastChainCmds.some(c=>c.isLoop) && previewTimePerTick===50")
+    assert upload_fields(page) == ['A', '', '', ''] and page.input_value('#fileInput').endswith('A.mid')
+    session.close()
+    print(filename, 'first import, stale reads, playing MIDI, loop and recent file recovery passed (mocked)')
 
 
 def check_upload_drafts(browser, filename):
@@ -1541,7 +1786,7 @@ def check_library(page):
             pending_details.append(route)
         elif path == '/api/song/10':
             route.fulfill(status=503, json=dict(ok=False), headers=headers)
-        elif path == '/api/download/7':
+        elif path in ('/api/download/7', '/api/download/8'):
             route.fulfill(body=sample, headers=headers, content_type='application/octet-stream')
         elif path == '/api/download/9':
             route.fulfill(status=503, json={'ok': False}, headers=headers)
@@ -1713,9 +1958,18 @@ def check_library(page):
     assert page.is_hidden('#playlistList [data-song="9"]')
     page.click(first)
     assert '测试地区' in page.inner_text('#songDetails')
+    fail_once(page, 'buildPreviewIndexes')
+    page.click('#latestSongs [data-song="8"]')
+    page.wait_for_selector('#songAction.error')
+    assert sum(path == '/api/download/8' for _, path, _ in requests) == 1
+    assert 'injected buildPreviewIndexes' in page.text_content('#toastStack')
+    assert page.is_visible('#library') and page.input_value('#fileInput').endswith('upload-test.mid')
+    assert page.evaluate("originalFileName==='upload-test' && currentFileOrigin==='local' && !currentSongId")
+    assert upload_fields(page) == local_draft
     page.click('#playlistList [data-song="7"]')
     page.wait_for_function("currentFileOrigin==='online' && String(currentSongId)==='7' && isPlaying")
     assert page.is_hidden('#library') and page.is_visible('#scene')
+    assert not page.input_value('#fileInput')
     assert page.is_visible('#shareBtn') and page.is_hidden('#publish')
     assert upload_fields(page) == ['', '', '', ''] and not page.text_content('#apiUploadStatus')
     page.click('#stopBtn')
@@ -2042,6 +2296,10 @@ if __name__ == '__main__':
             for file in sys.argv[1:] or ('dev.html', 'index.html'):
                 check_languages(browser, file)
                 check_upload(browser, file)
+                check_large_import(browser, file)
+                check_java_segments(browser, file)
+                check_failed_import(browser, file)
+                check_import_recovery(browser, file)
                 check_upload_drafts(browser, file)
                 check_upload_races(browser, file)
                 check_upload_edits(browser, file)
