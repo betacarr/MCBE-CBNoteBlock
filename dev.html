@@ -755,6 +755,7 @@
 </div>
 <div id="toastStack" aria-live="polite" aria-atomic="false"></div>
 </body>
+<script src="core.js"></script>
 <script>// A 全局状态与图标
 // A.1 文件与播放状态
 var currentFileArrayBuffer=null;
@@ -2830,89 +2831,11 @@ let importColorCache=null;
     else if(mq.addListener)mq.addListener(onSystemChange);
     applyTheme(loadTheme());
 })();
-// N CBND 导入导出
-// N.1 CBND 乐器顺序
-const CBND_INSTRUMENT_ORDER=['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling'];
-function getCBNDInstrumentId(instrumentName){const idx=CBND_INSTRUMENT_ORDER.indexOf(instrumentName);return idx===-1?0:idx;}
-// N.2 位写入器
-class BitWriter{
-    constructor(){this.bits=[];}
-    writeBits(value,bitLength){for(let i=bitLength-1;i>=0;i--)this.bits.push((value>>i)&1);}
-    toUint8Array(){
-        while(this.bits.length%8!==0)this.bits.push(0);
-        const bytes=new Uint8Array(this.bits.length/8);
-        for(let i=0;i<bytes.length;i++){
-            let byte=0;
-            for(let j=0;j<8;j++)byte=(byte<<1)|this.bits[i*8+j];
-            bytes[i]=byte;
-        }
-        return bytes;
-    }
-}
-// N.3 导出 CBND
-function foldKeyIntoRange(key,lo,hi){
-    let k=key|0;
-    if(!(hi>lo))return k;
-    let guard=200;
-    while(k<lo&&guard-->0)k+=12;
-    while(k>hi&&guard-->0)k-=12;
-    return k;
-}
+// N CBND 文件操作
 function foldKeysInPlace(items,lo,hi){
     if(!items)return items;
     for(const it of items)it.key=foldKeyIntoRange(it.key,lo,hi);
     return items;
-}
-function normalizeCmdKeyRange(cmds,lo,hi){
-    if(!cmds||cmds.length===0)return cmds;
-    return foldKeysInPlace(cmds,lo,hi);
-}
-function exportToCBND(chainCmds,tempo,loopOverride){
-    const writer=new BitWriter();
-    writer.writeBits(Math.min(255,Math.max(0,tempo)),8);
-    writer.writeBits(0,16);
-    chainCmds=chainCmds.filter(c=>!c.isLoop);
-    normalizeCmdKeyRange(chainCmds,0,127);
-    const seenTick=new Set();
-    const groups=[];
-    for(const cmd of chainCmds){
-        const instrId=getCBNDInstrumentId(cmd.instrumentName);
-        const keyNow=Math.min(127,Math.max(0,cmd.key));
-        const ticks=[];
-        for(const tick of cmd.ticks){
-            const tVal=tick+1;
-            if(!(tVal>=1&&tVal<=65534))continue;
-            const tk=instrId+'_'+keyNow+'_'+tick;
-            if(seenTick.has(tk))continue;
-            seenTick.add(tk);
-            ticks.push(tVal);
-        }
-        if(ticks.length)groups.push({instrId,key:keyNow,ticks});
-    }
-    for(let i=0;i<groups.length;i++){
-        const g=groups[i];
-        writer.writeBits(g.instrId,4);
-        writer.writeBits(g.key,7);
-        for(const tVal of g.ticks)writer.writeBits(tVal,16);
-        if(i<groups.length-1)writer.writeBits(0,16);
-    }
-    writer.writeBits(0xFFFF,16);
-    // N.3.1 循环标记
-    const lp=(loopOverride===undefined)?currentLoop:loopOverride;
-    if(lp&&lp.enabled){
-        const startTick=lp.startTick|0;
-        let songLen=lp.songLength|0;
-        if(!(songLen>0)){
-            let maxTick=-1;
-            for(const c of chainCmds)for(const t of c.ticks)if(t>maxTick)maxTick=t;
-            songLen=maxTick+1;
-        }
-        if(startTick>=0&&startTick<songLen&&(startTick+1)<=0xFFFE){
-            writer.writeBits(startTick+1,16);
-            writer.writeBits(Math.min(255,Math.max(0,lp.totalLoops|0)),8);
-        }
-    }
-    return writer.toUint8Array();
 }
 function downloadBinary(binaryData,filename,mime){
     const blob=new Blob([binaryData],{type:mime||'application/octet-stream'});
@@ -4790,13 +4713,16 @@ function getExportData(targetPlatform){
     return {...getScoreboardCommands(),chainCmds};
 }
 // T.3 各导出的具体实现
-async function doExportCBND(){
-    if(!currentNotes||currentNotes.length===0){showToast(t("915d"),'warn');return;}
-    const currentPlatform=document.querySelector('input[name="targetPlatform"]:checked').value;
-    const cmds=(currentPlatform==='bedrock')?lastChainCmds:generateChainCmdsForPlatform('bedrock');
-    if(!cmds||cmds.length===0){showToast(t("915d"),'warn');return;}
+// 下载与投稿共用一份编码入口，始终从基岩版分组写出。
+function buildCurrentCBNDBytes(){
+    const {chainCmds}=getExportData('bedrock');
+    if(!chainCmds.length)return null;
     const tempo=Math.min(255,Math.round(1000/previewTimePerTick));
-    const binary=exportToCBND(cmds,tempo);
+    return exportToCBND(chainCmds,tempo,currentLoop);
+}
+async function doExportCBND(){
+    const binary=buildCurrentCBNDBytes();
+    if(!binary){showToast(t("915d"),'warn');return;}
     downloadCBND(binary,`${originalFileName||'song'}.cbnd`);
 }
 function doExportText(){
@@ -6972,12 +6898,9 @@ function apiRenderStatus(online){
     el.innerHTML='<span style="color:var(--text-muted);">'+t("82d8")+why+'</span>';
 }
 function apiBuildCBNDBytes(){
-    const currentPlatform=document.querySelector('input[name="targetPlatform"]:checked').value;
-    const cmds=(currentPlatform==='bedrock')?lastChainCmds:generateChainCmdsForPlatform('bedrock');
-    if(!cmds||cmds.length===0)throw new TypeError(t("915d"));
-    const tempo=Math.min(255,Math.round(1000/previewTimePerTick));
-    const binary=exportToCBND(cmds,tempo);
-    if(!binary||binary.length===0)throw new TypeError(t("cc9b"));
+    const binary=buildCurrentCBNDBytes();
+    if(!binary)throw new TypeError(t("915d"));
+    if(binary.length===0)throw new TypeError(t("cc9b"));
     return binary;
 }
 // W.4.0 来源属性 / 许可协议

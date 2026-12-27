@@ -1,7 +1,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { baseline, startBrowser, upload, rename, probe } from './browser.mjs';
-import { manual, pulses } from './fixtures.mjs';
+import { manual, pulses, cbnd, nbs, loop } from './fixtures.mjs';
 
 let browser;
 before(async () => { browser = await startBrowser(); });
@@ -126,6 +126,40 @@ for (const file of ['dev.html','index.html']) {
             assert.equal(await page.evaluate(data => parseCBND(Uint8Array.from(data).buffer).notes[0].key,bytes),0);
         }
     });
+
+    if (!baseline) for (const platform of ['bedrock','java']) {
+        check('CBND · ' + platform + ' 预览下下载、投稿前重复编码与循环标记', async page => {
+            await page.check('[name=targetPlatform][value=' + platform + ']');
+            await page.check('#enableVelocity');
+            await upload(page,nbs,'pulse.nbs');
+            const api = await page.evaluate(() => {
+                [currentNotes,previewNotes,lastChainCmds].forEach(items => {
+                    items.forEach(item => {
+                        if (item.ticks) Object.freeze(item.ticks);
+                        Object.freeze(item);
+                    });
+                    Object.freeze(items);
+                });
+                Object.freeze(currentLoop);
+                const bytes = apiBuildCBNDBytes();
+                const without = exportToCBND(getExportData('bedrock').chainCmds,13);
+                return {
+                    first:[...bytes], second:[...apiBuildCBNDBytes()],
+                    loop:parseCBND(bytes.buffer).loop, omitted:parseCBND(without.buffer).loop
+                };
+            });
+            assert.deepEqual(api.first,[13,...cbnd.subarray(1)]);
+            assert.deepEqual(api.second,api.first);
+            assert.deepEqual(api.loop,loop);
+            assert.equal(api.omitted,null);
+            await page.click('[data-wiz=cbnd]');
+            const download = page.waitForEvent('download');
+            await page.click('#exportBtn');
+            const bytes = [];
+            for await (const chunk of await (await download).createReadStream()) bytes.push(...chunk);
+            assert.deepEqual(bytes,api.first);
+        });
+    }
 
     for (const size of [400,800]) {
         check('Java ' + size + ' 脉冲 · 红石导出与语言刷新调用次数', async (page,t) => {
