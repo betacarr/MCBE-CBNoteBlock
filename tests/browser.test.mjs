@@ -190,6 +190,47 @@ for (const file of ['dev.html','index.html']) {
         assert.equal(await page.evaluate(() => copiedText),await page.textContent('#cmd-block-0 pre'));
     });
 
+    if (!baseline) check('垂直高度按导出平台的分段数判断，改名更新提示，翻译与重复导出复用结果', async page => {
+        const result=await page.evaluate(() => {
+            // 378 组音符。16 字符名称使 Java 的一组额外分段，加上两个头部方块刚好超高。
+            const notes=Array.from({length:700},(_,i)=>({tick:i*2,key:54,instrument:0,velocity:100}));
+            for(let instrument=0;instrument<16;instrument++){
+                for(let key=42;key<=66&&notes.length<1077;key++){
+                    if(instrument!==0||key!==54)notes.push({tick:0,key,instrument,velocity:100});
+                }
+            }
+            const input=document.getElementById('scoreboardName');
+            input.value='abcdefghijklmnop';
+            handleFile(buildNBSFile(notes,1400,20,null).bytes.buffer,'nbs');
+            const hint=document.getElementById('blockLayoutHint');
+            const showsWarning=()=>hint.style.display==='block'&&hint.textContent===t('886b',{h:385,maxHeight:319});
+            const visible=lastChainCmds;
+            resetCalls();
+            wizSetFromType('structure_java');
+            wizSelect(4,'vertical');
+            const java=getExportData('java').chainCmds;
+            const before=[visible.length,java.length,showsWarning(),calls.commands];
+            resetCalls();
+            setLanguage('zh-CN');
+            const lang=[showsWarning(),calls.commands,calls.layout];
+            const reuse=getExportData('java').chainCmds===java&&lastChainCmds===visible&&calls.commands===0;
+            input.value='abcdefghijklmno';
+            flushScoreboardUpdate();
+            const shorter=getExportData('java').chainCmds;
+            const after=[shorter.length,hint.textContent,hint.style.display,calls.commands,calls.indexes,calls.waterfall];
+            // 反向跨平台，预览超高，但导出的基岩版未超高。
+            wizSetFromType('structure_be');
+            document.querySelector('[name=targetPlatform][value=java]').click();
+            input.value='abcdefghijklmnop';
+            flushScoreboardUpdate();
+            wizSelect(4,'vertical');
+            const reverse=[lastChainCmds.length,getExportData('bedrock').chainCmds.length,hint.textContent];
+            return {before,lang,reuse,after,reverse};
+        });
+        assert.deepEqual(result,{before:[378,379,true,1],lang:[true,0,0],reuse:true,
+            after:[378,'','none',2,0,0],reverse:[379,378,'']});
+    });
+
     if (!baseline) check('分批渲染过程中切语言并改名，不残留过期片段', async page => {
         const count = await page.evaluate(() => {
             const notes=Array.from({length:480},(_,i) =>
@@ -364,6 +405,7 @@ for (const file of ['dev.html','index.html']) {
                     Object.freeze(items);
                 });
                 Object.freeze(currentLoop);
+                resetCalls();
                 const bytes = apiBuildCBNDBytes();
                 const without = exportToCBND(getExportData('bedrock').chainCmds,13);
                 return {
@@ -381,6 +423,7 @@ for (const file of ['dev.html','index.html']) {
             const bytes = [];
             for await (const chunk of await (await download).createReadStream()) bytes.push(...chunk);
             assert.deepEqual(bytes,api.first);
+            assert.equal(await page.evaluate(() => calls.commands),platform==='bedrock'?0:1);
         });
     }
 
