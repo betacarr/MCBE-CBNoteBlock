@@ -755,13 +755,15 @@
 </div>
 <div id="toastStack" aria-live="polite" aria-atomic="false"></div>
 </body>
+<script src="./src/library-client.js"></script>
 <script>// A 全局状态与图标
 // A.1 文件与播放状态
 var currentFileArrayBuffer=null;
 var currentFileType=null;
 let originalFileName='',currentSongName='',currentSongAuthor='',previewTimePerTick=50,previewTimer=null,playbackStartTime=0,isDragging=false,dragTargetTick=0,isDraggingProgress=false,wasPlayingBeforeDrag=false,importSeq=0,importCopiedSet=new Set(),importCanvas=null,importCtx=null,importFlashUntil=0;
 let elProgressFill=null,elTickDisplay=null;
-let currentSongId='',shareBtnTimer=null,pendingShareSong=null,shareParamsImported=false;
+let currentFileOrigin='',currentSongId='',activeFileLoad=null;
+let shareBtnTimer=null,pendingShareSong=null,shareParamsImported=false;
 // A.2 SVG 图标常量
 const ICON_PLAY=`<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" style="vertical-align:middle"><polygon points="5,3 19,12 5,21"/></svg>`;
 const ICON_PAUSE=`<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" style="vertical-align:middle"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
@@ -943,11 +945,10 @@ function refreshLanguageUI(){
     if(typeof wizRender==='function')wizRender();
     if(typeof updateRedstoneInfo==='function')updateRedstoneInfo();
     if(typeof resizeWaterfall==='function')resizeWaterfall();
-    if(typeof apiRenderStatus==='function')apiRenderStatus(apiMode);
-    if(typeof apiSyncSourceRow==='function')apiSyncSourceRow();
+    apiRenderStatus();
+    if(apiClient)apiSyncSourceRow();
     if(typeof apiRenderQuotaCountdown==='function')apiRenderQuotaCountdown();
     if(typeof apiRefreshSortDir==='function')apiRefreshSortDir();
-    if(typeof apiSyncUploadName==='function')apiSyncUploadName();
     if(typeof updatePlaylistSource==='function'&&apiSourceLabel)updatePlaylistSource(apiSourceLabel);
     if(typeof renderLatestSongs==='function'&&lastLatestSongs)renderLatestSongs(lastLatestSongs);
     if(typeof drawImportCanvas==='function')drawImportCanvas();
@@ -957,10 +958,7 @@ function refreshLanguageUI(){
     }
     const shareBtnEl=document.getElementById('shareBtn');
     if(shareBtnEl&&!shareBtnEl.classList.contains('copied'))shareBtnEl.textContent=t("4f85");
-    const plModal=document.getElementById('playlistModal');
-    if(plModal&&!plModal.classList.contains('hidden')&&typeof apiRenderPage==='function'){
-        apiRenderPage(apiCurPage||1).catch(function(){});
-    }
+    if(apiDisplayedPage)apiPaintPage(apiDisplayedPage.params,apiDisplayedPage.data);
 }
 function initLangSelect(){
     const el=document.getElementById('langSelect');
@@ -1020,86 +1018,92 @@ function removeToast(el){
         if(el.parentNode)el.parentNode.removeChild(el);
     },200);
 }
-const API_DEAD_MSG=t("badc");
-function isApiUnreachable(e){
-    const nm=(e&&e.name)||'';
-    if(nm==='AbortError'||nm==='TimeoutError')return true;
-    const m=String((e&&e.message)||e||'');
-    if(/Failed to fetch|NetworkError|Load failed|请求超时|Request timed out|timed out|net::ERR/i.test(m))return true;
-    return false;
+// 网络层只返回错误类型、状态码和协议字段，显示时再按当前语言翻译。
+function apiErrorMessage(error){
+    if(!error||!error.kind)return String((error&&error.message)||error||t("f604"));
+    if(error.kind==='network')return t("badc");
+    if(error.kind==='timeout')return t("ed1e");
+    if(error.kind==='invalid')return t("f604");
+    if(error.code==='SOURCE_TOO_LONG'&&apiRights)return t("5331").replace('200',apiRights.sourceMaxLen);
+    if(error.code==='MISSING_SOURCE'&&apiRights&&apiRights.sourceRequiredFor.join(',')!=='2,4'){
+        return t("af7b")+' *';
+    }
+    return apiErrDescribe({message:error.serverMessage,code:error.code,detail:error.detail},
+        error.kind==='http'?error.status:null);
 }
 const API_ERR_TEXT={
-    PAYLOAD_TOO_LARGE:t("f0d9"),
-    TOO_LARGE:t("f0d9"),
-    TOO_SHORT:t("2e54"),
-    BAD_MAGIC:t("1d41"),
-    NOT_CBND:t("e52d"),
-    BAD_VERSION:t("a464"),
-    BAD_TEMPO:t("2469"),
-    BAD_MARKER:t("ba7a"),
-    BAD_TYPE:t("06d1"),
-    BAD_INSTRUMENT:t("033f"),
-    BAD_KEY:t("2e28"),
-    BAD_CONTENT:t("46d5"),
-    TICK_TOO_LARGE:t("50c9"),
-    TOO_COMPLEX:t("cd10"),
-    TOO_MANY_NOTES:t("6b56"),
-    EMPTY_NOTES:t("dca4"),
-    NO_NOTES:t("dca4"),
-    TRUNCATED:t("5ce9"),
-    LENGTH_MISMATCH:t("0f8c"),
-    BAD_EXTENSION:t("e7e0"),
-    EMPTY_BODY:t("4969"),
-    CLIENT_ABORTED:t("9494"),
-    UPLOAD_FAILED:t("a997"),
-    MISSING_NAME:t("cb9b"),
-    BAD_NAME:t("362d"),
-    BAD_SHA256:t("6ab8"),
-    WRITE_FAILED:t("e4af"),
-    FILE_EXISTS:t("348c"),
-    REPLACE_FAILED:t("1dfa"),
-    MISSING_SOURCE_TYPE:t("1ea4"),
-    INVALID_SOURCE_TYPE:t("422d"),
-    MISSING_LICENSE_TYPE:t("a56a"),
-    INVALID_LICENSE_TYPE:t("c114"),
-    MISSING_SOURCE:t("4620"),
-    SOURCE_TOO_LONG:t("5331"),
-    DUPLICATE_IN_LIBRARY:t("0fd0"),
-    DUPLICATE_IN_REVIEW:t("0288"),
-    DUPLICATE:t("af82"),
-    NOT_DUPLICATE:t("5b45"),
-    RATE_LIMITED:t("5557"),
-    QUOTA_EXCEEDED:t("153b"),
-    LOGIN_RATE_LIMITED:t("f56b"),
-    NOT_FOUND:t("6f3f"),
-    SONG_NOT_FOUND:t("766b"),
-    FILE_MISSING:t("e3d4"),
-    READ_FAILED:t("1211"),
-    MISSING_ID:t("fbda"),
-    MISSING_QUERY:t("7fc9"),
-    BAD_ID:t("457c"),
-    BAD_DATE:t("d932"),
-    MISSING_DATE:t("f5e0"),
-    INTERNAL:t("780a"),
-    UNAUTHORIZED:t("7438"),
-    ADMIN_DISABLED:t("f254"),
-    ADMIN_IP_FORBIDDEN:t("e648"),
-    HTTPS_REQUIRED:t("d8a3"),
-    NO_SUCH_ADMIN_API:t("93d4"),
-    NOT_DELETED:t("0a81"),
-    TRASH_FAILED:t("4851"),
-    ARCHIVE_FAILED:t("40d3"),
-    RESTORE_FAILED:t("1841"),
-    PURGE_FAILED:t("3f7f"),
-    TITLE_TOO_LONG:t("9bdf"),
-    TOO_MANY_ITEMS:t("0e24"),
-    ITEM_TOO_LONG:t("d7c4"),
-    EMPTY_ITEMS:t("7626"),
-    UNKNOWN_CONFIG_KEY:t("c16d"),
-    CONFIG_NOT_A_NUMBER:t("699a"),
-    CONFIG_OUT_OF_RANGE:t("1adb"),
-    MISSING_CONFIG_PATCH:t("028e"),
-    NO_CHANGE:t("a2c6")
+    __proto__:null,
+    PAYLOAD_TOO_LARGE:"f0d9",
+    TOO_LARGE:"f0d9",
+    TOO_SHORT:"2e54",
+    BAD_MAGIC:"1d41",
+    NOT_CBND:"e52d",
+    BAD_VERSION:"a464",
+    BAD_TEMPO:"2469",
+    BAD_MARKER:"ba7a",
+    BAD_TYPE:"06d1",
+    BAD_INSTRUMENT:"033f",
+    BAD_KEY:"2e28",
+    BAD_CONTENT:"46d5",
+    TICK_TOO_LARGE:"50c9",
+    TOO_COMPLEX:"cd10",
+    TOO_MANY_NOTES:"6b56",
+    EMPTY_NOTES:"dca4",
+    NO_NOTES:"dca4",
+    TRUNCATED:"5ce9",
+    LENGTH_MISMATCH:"0f8c",
+    BAD_EXTENSION:"e7e0",
+    EMPTY_BODY:"4969",
+    CLIENT_ABORTED:"9494",
+    UPLOAD_FAILED:"a997",
+    MISSING_NAME:"cb9b",
+    BAD_NAME:"362d",
+    BAD_SHA256:"6ab8",
+    WRITE_FAILED:"e4af",
+    FILE_EXISTS:"348c",
+    REPLACE_FAILED:"1dfa",
+    MISSING_SOURCE_TYPE:"1ea4",
+    INVALID_SOURCE_TYPE:"422d",
+    MISSING_LICENSE_TYPE:"a56a",
+    INVALID_LICENSE_TYPE:"c114",
+    MISSING_SOURCE:"4620",
+    SOURCE_TOO_LONG:"5331",
+    DUPLICATE_IN_LIBRARY:"0fd0",
+    DUPLICATE_IN_REVIEW:"0288",
+    DUPLICATE:"af82",
+    NOT_DUPLICATE:"5b45",
+    RATE_LIMITED:"5557",
+    QUOTA_EXCEEDED:"153b",
+    LOGIN_RATE_LIMITED:"f56b",
+    NOT_FOUND:"6f3f",
+    SONG_NOT_FOUND:"766b",
+    FILE_MISSING:"e3d4",
+    READ_FAILED:"1211",
+    MISSING_ID:"fbda",
+    MISSING_QUERY:"7fc9",
+    BAD_ID:"457c",
+    BAD_DATE:"d932",
+    MISSING_DATE:"f5e0",
+    INTERNAL:"780a",
+    UNAUTHORIZED:"7438",
+    ADMIN_DISABLED:"f254",
+    ADMIN_IP_FORBIDDEN:"e648",
+    HTTPS_REQUIRED:"d8a3",
+    NO_SUCH_ADMIN_API:"93d4",
+    NOT_DELETED:"0a81",
+    TRASH_FAILED:"4851",
+    ARCHIVE_FAILED:"40d3",
+    RESTORE_FAILED:"1841",
+    PURGE_FAILED:"3f7f",
+    TITLE_TOO_LONG:"9bdf",
+    TOO_MANY_ITEMS:"0e24",
+    ITEM_TOO_LONG:"d7c4",
+    EMPTY_ITEMS:"7626",
+    UNKNOWN_CONFIG_KEY:"c16d",
+    CONFIG_NOT_A_NUMBER:"699a",
+    CONFIG_OUT_OF_RANGE:"1adb",
+    MISSING_CONFIG_PATCH:"028e",
+    NO_CHANGE:"a2c6"
 };
 function apiStatusText(status){
     switch(Number(status)){
@@ -1121,9 +1125,9 @@ function apiStatusText(status){
 function apiErrText(err,status){
     if(!err)return apiStatusText(status);
     const rawMsg=err.message;
-    if(rawMsg&&API_ERR_TEXT[rawMsg])return API_ERR_TEXT[rawMsg];
+    if(rawMsg&&API_ERR_TEXT[rawMsg])return t(API_ERR_TEXT[rawMsg]);
     const rawCode=err.code;
-    if(rawCode&&API_ERR_TEXT[rawCode])return API_ERR_TEXT[rawCode];
+    if(rawCode&&API_ERR_TEXT[rawCode])return t(API_ERR_TEXT[rawCode]);
     const st=(status!=null)?status:(/^\d+$/.test(String(rawCode||''))?rawCode:null);
     const base=apiStatusText(st);
     if(rawMsg&&!/^\d+$/.test(String(rawMsg)))return base+t("f6d1",{why:rawMsg});
@@ -1142,11 +1146,6 @@ function apiErrDescribe(err,status){
         }
     }
     return text;
-}
-async function apiThrowForResponse(r){
-    let body=null;
-    try{body=await r.json();}catch(_){}
-    throw new Error(apiErrDescribe(body&&body.error,r.status));
 }
 function reportError(msg,opts){
     const o=opts||{};
@@ -2261,51 +2260,57 @@ function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTic
 let currentNotes=[];
 let previewNotesByTick=new Map();
 let chainCmdByTick=new Map();
-// I.2 文件入口
-function handleFile(arrayBuffer,fileType){
-    currentSongId='';
+// I.2 文件入口。先解析，再一次性切换曲谱。最新选中的文件优先。
+function beginFileLoad(){
+    if(activeFileLoad&&activeFileLoad.abort)activeFileLoad.abort();
+    activeFileLoad=typeof AbortController==='function'?new AbortController():{};
+    return activeFileLoad;
+}
+function parseMusicBuffer(arrayBuffer,fileType){
+    let result;
+    if(fileType==='midi'){
+        result=parseMIDI(arrayBuffer,document.getElementById('enableSnap').checked);
+        result.timePerTick=50;
+        result.songName=result.songName||t("d89f");
+    }else if(fileType==='nbs'||fileType==='cbnd'){
+        result=fileType==='nbs'?parseNBS(arrayBuffer):parseCBND(arrayBuffer);
+        result.timePerTick=result.tempo>0?1000/result.tempo:50;
+        if(fileType==='cbnd')result.songName=t("7e63");
+    }else{
+        throw new Error(t("119c"));
+    }
+    if(!result.notes||!result.notes.length)throw new Error(t("08f4"));
+    return result;
+}
+function applyMusicFile(arrayBuffer,fileType,fileName,result,songId=''){
+    if(isPlaying)stopPreview();
+    currentFileArrayBuffer=arrayBuffer;
+    currentFileType=fileType;
+    originalFileName=stripFileExt(fileName)||'song';
+    currentSongId=songId;
+    currentFileOrigin=songId?'online':'local';
+    currentNotes=result.notes;
+    currentSongName=result.songName||'';
+    currentSongAuthor=result.songAuthor||'';
+    currentLoop=(result.loop&&result.loop.enabled)?{enabled:true,startTick:result.loop.startTick|0,totalLoops:result.loop.totalLoops|0,songLength:result.songLength|0}:null;
+    document.getElementById('enableSnap').disabled=fileType!=='midi';
+    const octaveShift=parseInt(document.getElementById('octaveShift').value);
+    const mode=document.querySelector('input[name="soundMode"]:checked').value;
+    const customSoundKey=mode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null;
+    renderResults(currentNotes,result.songLength,currentSongName,octaveShift,mode==='harp'||mode==='custom',result.timePerTick,customSoundKey);
+    if(songId)document.getElementById('fileInput').value='';
+    window.dispatchEvent(new CustomEvent('cbnote:file-loaded',{
+        detail:{origin:currentFileOrigin,name:originalFileName,id:currentSongId}
+    }));
+}
+function handleFile(arrayBuffer,fileType,fileName,load=beginFileLoad()){
+    if(load!==activeFileLoad)return;
     try{
-        wavProgressReset();
-        if(isPlaying)stopPreview();
-        currentFileArrayBuffer=arrayBuffer;
-        currentFileType=fileType;
-        var enableSnap=document.getElementById('enableSnap');
-        if(fileType==='midi'){
-            enableSnap.disabled=false;
-            processMidi(arrayBuffer,enableSnap.checked);
-        }else{
-            enableSnap.disabled=true;
-            var result;
-            if(fileType==='nbs'){
-                result=parseNBS(arrayBuffer);
-                result.timePerTick=(result.tempo>0)?1000/result.tempo:50;
-                result.songName=result.songName||'';
-            }else if(fileType==='cbnd'){
-                result=parseCBND(arrayBuffer);
-                result.timePerTick=(result.tempo>0)?1000/result.tempo:50;
-                result.songName=t("7e63");
-            }else{
-                reportError(t("119c"),{el:'stats'});
-                return;
-            }
-            if(!result||!result.notes||result.notes.length===0){
-                reportError(t("08f4"),{el:'stats'});
-                return;
-            }
-            currentNotes=result.notes;
-            currentSongName=result.songName||'';
-            currentSongAuthor=result.songAuthor||'';
-            currentLoop=(result.loop&&result.loop.enabled)?{enabled:true,startTick:result.loop.startTick|0,totalLoops:result.loop.totalLoops|0,songLength:result.songLength|0}:null;
-            var octaveShift=parseInt(document.getElementById('octaveShift').value);
-            var mode=document.querySelector('input[name="soundMode"]:checked').value;
-            var isHarpOrCustom=(mode==='harp'||mode==='custom');
-            var customSoundKey=null;
-            if(mode==='custom')customSoundKey=sanitizeCustomSound(document.getElementById('customSoundInput').value);
-            renderResults(result.notes,result.songLength,currentSongName,octaveShift,isHarpOrCustom,result.timePerTick,customSoundKey);
-        }
+        const result=parseMusicBuffer(arrayBuffer,fileType);
+        applyMusicFile(arrayBuffer,fileType,fileName||originalFileName,result);
     }catch(e){
         console.error(t("245a"),e);
-        reportError(t("88fc")+((e&&e.message)?e.message:e),{el:'stats'});
+        reportError(t("88fc")+((e&&e.message)?e.message:e),{el:'stats',silent:!!currentNotes.length});
     }
 }
 function sanitizeCustomSound(value){return value.replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
@@ -2337,17 +2342,15 @@ document.getElementById('fileInput').addEventListener('change',(e)=>{
     const file=e.target.files[0];
     if(!file)return;
     const fileName=file.name.toLowerCase();
-    const fullName=file.name;
-    const baseName=stripFileExt(fullName);
-    originalFileName=baseName||'song';
-    currentFileOrigin='local';
-    apiUpdateUploadBox();
+    const load=beginFileLoad();
     const fileType=fileName.endsWith('.nbs')?'nbs':(fileName.endsWith('.mid')||fileName.endsWith('.midi')?'midi':fileName.endsWith('.cbnd')?'cbnd':null);
     if(!fileType){showToast(t("ad78"),'error');return;}
-    document.getElementById('stats').innerHTML=t("6ba1");
+    if(!currentNotes.length)document.getElementById('stats').textContent=t("6ba1");
     const reader=new FileReader();
-    reader.onload=(e)=>handleFile(e.target.result,fileType);
-    reader.onerror=()=>reportError(t("b65c"),{el:'stats'});
+    reader.onload=(e)=>handleFile(e.target.result,fileType,file.name,load);
+    reader.onerror=()=>{
+        if(load===activeFileLoad)reportError(t("b65c"),{el:'stats',silent:!!currentNotes.length});
+    };
     reader.readAsArrayBuffer(file);
 });
 // J.2 播放控制
@@ -2444,7 +2447,15 @@ window.addEventListener('DOMContentLoaded',function(){
         const m=(r&&r.message)?r.message:String(r||t("ce51"));
         showToast(t("edaa")+m,'error');
     });
-    try{if(typeof initApiPanel==='function')initApiPanel();}catch(e){console.warn(t("a964"),e);}
+    try{initApiPanel();}catch(e){
+        apiClient=null;
+        console.warn(t("a964"),e);
+    }
+    if(!apiClient){
+        document.getElementById('openPlaylistBtn').disabled=true;
+        renderLatestSongs([]);
+        apiSetOnline(false);
+    }
     document.getElementById('playBtn').innerHTML=`${ICON_PLAY} ${t("29ab")}`;
     document.getElementById('stopBtn').innerHTML=`${ICON_STOP} ${t("4b7f")}`;
     var modal=document.getElementById('updateModal');
@@ -2486,10 +2497,10 @@ window.addEventListener('DOMContentLoaded',function(){
     document.getElementById('waterfallCanvas').addEventListener('click',function(){
         if(lowPerformanceMode)exitLowPerformanceMode();
     });
-    loadPlaylist();
-    initPlaylistEvents();
-    plHookResize();
-    initSharedSong();
+    if(apiClient){
+        loadPlaylist();
+        initSharedSong();
+    }
     initImportCanvas();
     const loadingEl=document.getElementById('loadingOverlay');
     if(loadingEl){
@@ -3016,12 +3027,7 @@ async function annLoad(reset){
     const moreBtn=document.getElementById('annMoreBtn');
     if(statusEl)statusEl.textContent=reset?'':t("2e7e");
     try{
-        const url='/api/announcements?limit='+ANN_PAGE_SIZE+'&offset='+annOffset;
-        const resp=await apiFetch(url,null,API_REQ_TIMEOUT_MS);
-        if(!resp.ok)await apiThrowForResponse(resp);
-        const j=await resp.json();
-        if(!j||j.ok!==true||!j.data)throw new Error(apiErrText(j&&j.error,resp.status));
-        const d=j.data;
+        const d=await apiClient.announcements({limit:ANN_PAGE_SIZE,offset:annOffset});
         annTotal=d.total;
         const sub=document.getElementById('annSubtitle');
         if(sub&&reset)sub.innerHTML=d.subtitle||'';
@@ -3045,28 +3051,29 @@ async function annLoad(reset){
         }
         annLoaded=true;
     }catch(e){
-        const raw=String((e&&e.message)||e);
-        const dead=isApiUnreachable(e);
+        const raw=apiErrorMessage(e);
+        if(reset)document.getElementById('annList').textContent='';
         if(statusEl)statusEl.textContent=t("b395")+raw;
-        if(moreBtn)moreBtn.style.display='none';
-        showToast(dead?API_DEAD_MSG:(t("4798")+raw),'error');
+        if(moreBtn)moreBtn.style.display='';
+        showToast(t("4798")+raw,'error');
     }finally{
         annLoading=false;
     }
 }
 function initAnnouncements(){
     if(noticeDisabled())return;
+    if(!apiClient){
+        document.getElementById('annList').textContent=t("5880");
+        return;
+    }
     const moreBtn=document.getElementById('annMoreBtn');
     if(moreBtn){
-        moreBtn.addEventListener('click',function(){annLoad(false);});
+        moreBtn.addEventListener('click',function(){annLoad(!annLoaded);});
     }
     annLoad(true);
 }
 // O 在线歌单
 // O.1 加载歌单
-async function loadPlaylist(){
-    return await apiOrFallbackLoad();
-}
 let apiSourceLabel='';
 function updatePlaylistSource(label){
     apiSourceLabel=label||'';
@@ -3091,61 +3098,59 @@ function renderLatestSongs(songs){
         return;
     }
     container.innerHTML=songs.map(song=>`
-        <span class="playlist-item" data-file="${escapeHtml(song.file)}" data-type="${escapeHtml(song.type)}" data-name="${escapeHtml(song.name)}">
+        <span class="playlist-item" data-id="${escapeHtml(song.id)}" data-type="${escapeHtml(song.type)}" data-name="${escapeHtml(song.name)}">
             ${escapeHtml(song.name)}
             <span class="badge">${escapeHtml(song.type)}</span>
         </span>
     `).join('');
     container.querySelectorAll('.playlist-item').forEach(el=>{
         el.addEventListener('click',function(){
-            const nm=this.getAttribute('data-name');
-            if(nm)apiLastLoadedName=nm;
-            loadSongFromPlaylist(this.dataset.file,this.dataset.type,nm);
+            loadOnlineSong(this.dataset.id,this.dataset.name);
         });
     });
 }
-// O.3 加载在线歌曲
-async function loadSongFromPlaylist(filePath,type,displayName){
-    currentSongId=songIdFromFile(filePath);
-    document.getElementById('fileInput').value='';
-    const statsEl=document.getElementById('stats');
-    const shortName=String(filePath).split('/').pop();
+// O.3 在线选歌和分享下载复用同一条路径。详情缺失不影响 CBND 下载。
+async function loadOnlineSong(id,displayName,shared=false,load=beginFileLoad()){
+    const options={signal:load.signal};
     try{
-        let resp;
-        try{resp=await fetch(filePath);}catch(netErr){const msg=netErr&&netErr.message?netErr.message:String(netErr);throw new Error(t("1e90",{path:filePath,msg:msg}));}
-        if(!resp.ok){
-            let why='';
-            try{
-                const ej=await resp.json();
-                why=apiErrDescribe(ej&&ej.error,resp.status);
-            }catch(_){
-                why=t("4de8",{status:resp.status,text:(resp.statusText?(' '+resp.statusText):'')});
-            }
-            throw new Error(t("7657",{path:filePath,why:why}));
+        let meta=null;
+        if(shared){
+            try{meta=await apiClient.detail(id,options);}catch(_){}
+            if(load!==activeFileLoad)return false;
         }
-        let buffer;
-        try{buffer=await resp.arrayBuffer();}catch(readErr){const msg=readErr&&readErr.message?readErr.message:String(readErr);throw new Error(t("0345",{path:filePath,msg:msg}));}
-        if(!buffer||buffer.byteLength===0)throw new Error(t("bab6",{path:filePath}));
-        const nameForFile=(displayName&&String(displayName).trim())?String(displayName).trim():filePath;
-        loadAndParseBuffer(buffer,type,nameForFile,'online');
+        const buffer=await apiClient.download(id,options);
+        if(load!==activeFileLoad)return false;
+        const result=parseMusicBuffer(buffer,'cbnd');
+        const name=String((meta&&meta.name)||displayName||'').trim()||('song-'+id);
+        shareParamsImported=false;
+        if(shared){
+            try{applyShareParams();}catch(_){}
+        }
+        applyMusicFile(buffer,'cbnd',name.split('/').pop().split('\\').pop(),result,String(id));
+        if(shared){
+            pendingShareSong={meta,songId:id};
+            maybeOpenPendingShare();
+        }else{
+            setTimeout(function(){
+                if(load===activeFileLoad&&!isPlaying)startPreview();
+            },100);
+        }
+        return true;
     }catch(e){
-        const fullMsg=(e&&e.message)?e.message:String(e);
-        console.error(t("d287",{path:filePath}),e);
-        const dead=isApiUnreachable(e);
-        if(statsEl)statsEl.innerHTML='<span class="error">'+ICON_ERROR+' '+t("2360")+'<br>'
-            +t("f986")+escapeHtml(shortName)+'<br>'
-            +t("dd64")+escapeHtml(fullMsg).replace(/\n/g,'<br>')+'</span>';
-        showToast(dead?API_DEAD_MSG:t("38d2",{reason:fullMsg}),'error');
+        if(load!==activeFileLoad||e.kind==='cancelled')return false;
+        const reason=apiErrorMessage(e);
+        reportError(t(shared?"0579":"38d2",{reason}),{el:'stats',silent:!!currentNotes.length});
+        return false;
     }
 }
-// O.2 分享链接：?shareid=<id> 时自动拉取并加载歌曲（不自动播放）
+// O.3.1 分享链接：?shareid=<id> 时自动拉取并加载歌曲（不自动播放）
 function sharedSongId(){
     const m=/[?&]shareid=([^&#]*)/.exec(location.search);
     if(!m)return '';
     let v='';try{v=decodeURIComponent(m[1]);}catch(_){v=m[1];}
     return String(v||'').trim();
 }
-// O.2.1 公告开关：?notice=false 时不显示公告弹窗，也不请求公告接口
+// O.3.2 公告开关：?notice=false 时不显示公告弹窗，也不请求公告接口
 function isCrawlerUA(){
     const ua=(navigator&&navigator.userAgent)||'';
     return /bot|crawler|spider|crawling|bingpreview|slurp|yandex|baiduspider|duckduckbot|applebot|semrush|ahrefs|facebookexternalhit|twitterbot|linkedinbot|embedly|quora link preview|pinterest/i.test(ua);
@@ -3158,50 +3163,14 @@ function noticeDisabled(){
     v=String(v||'').trim().toLowerCase();
     return v==='false'||v==='0'||v==='off'||v==='no';
 }
-async function initSharedSong(){
+function initSharedSong(){
     const sid=sharedSongId();
     if(!sid)return;
-    const statsEl=document.getElementById('stats');
-    if(statsEl)statsEl.innerHTML='<span style="color:var(--text-muted);">'+escapeHtml(t("ca3b"))+'</span>';
-    try{
-        let meta=null;
-        try{
-            const mr=await apiFetch('/api/song/'+encodeURIComponent(sid),null,API_REQ_TIMEOUT_MS);
-            if(!mr.ok)await apiThrowForResponse(mr);
-            const mj=await mr.json();
-            if(mj&&mj.ok&&mj.data)meta=mj.data;
-        }catch(_metaErr){
-            meta=null;
-        }
-        const songName=(meta&&meta.name)?String(meta.name):'';
-        const dr=await apiFetch('/api/download/'+encodeURIComponent(sid),null,API_REQ_TIMEOUT_MS*4);
-        if(!dr.ok)await apiThrowForResponse(dr);
-        const buf=await dr.arrayBuffer();
-        if(!buf||buf.byteLength===0)throw new Error(t("bab6",{path:'/api/download/'+sid}));
-        apiLastLoadedName=songName;
-        currentSongId=sid;
-        shareParamsImported=false;
-        try{applyShareParams();}catch(_paramErr){}
-        loadAndParseBuffer(buf,'cbnd',songName||('song-'+sid),'online',false);
-        pendingShareSong={meta:meta,songId:sid};
-        maybeOpenPendingShare();
-    }catch(e){
-        const raw=String((e&&e.message)||e);
-        const dead=isApiUnreachable(e);
-        if(statsEl)statsEl.innerHTML='<span class="error">'+ICON_ERROR+' '+t("2360")+'<br>'
-            +t("f986")+'#'+escapeHtml(sid)+'<br>'
-            +t("dd64")+escapeHtml(raw).replace(/\n/g,'<br>')+'</span>';
-        showToast(dead?API_DEAD_MSG:t("0579",{reason:raw}),'error');
-    }
+    if(!currentNotes.length)document.getElementById('stats').textContent=t("ca3b");
+    return loadOnlineSong(sid,'',true);
 }
-// O.2.2 分享：歌曲 ID、参数设置与分享弹窗
+// O.4 分享参数设置与弹窗
 const SHARE_BASE='https://c.zero0.asia/';
-function songIdFromFile(filePath){
-    const m=/\/api\/download\/([^/?#]+)/.exec(String(filePath||''));
-    if(!m)return '';
-    let v='';try{v=decodeURIComponent(m[1]);}catch(_){v=m[1];}
-    return /^\d+$/.test(String(v).trim())?String(v).trim():'';
-}
 function currentShareParams(){
     const modeEl=document.querySelector('input[name="soundMode"]:checked');
     const platEl=document.querySelector('input[name="targetPlatform"]:checked');
@@ -3321,11 +3290,11 @@ function applyShareParams(){
 function shareCardHtml(meta,songId){
     if(!meta)meta={};
     const name=String(meta.name||currentSongName||originalFileName||('#'+songId));
-    const dur=meta.sec!=null?fmtDuration(meta.sec):'--:--';
-    const group=(meta.group!=null?meta.group:'--');
+    const dur=meta.durationSec!=null?fmtDuration(meta.durationSec):'--:--';
+    const group=(meta.instrumentGroups!=null?meta.instrumentGroups:'--');
     const tempo=(meta.tempo!=null?meta.tempo:'--');
     const dl=meta.downloads||0;
-    const loopTag=meta.loop?'<span class="pl-badge">'+t("6095")+'</span>':'';
+    const loopTag=meta.supportsLoop?'<span class="pl-badge">'+t("6095")+'</span>':'';
     const stLabel=plSourceLabel(meta.sourceType),ltLabel=plLicenseLabel(meta.licenseType);
     let rightsHtml='';
     if(stLabel||ltLabel){
@@ -3345,7 +3314,7 @@ function shareCardHtml(meta,songId){
         +'<span>'+escapeHtml(dur)+'</span>'
         +'<span>'+escapeHtml(String(group))+' CB</span>'
         +'<span>'+escapeHtml(String(tempo))+' t/s</span>'
-        +'<span>↓'+dl+'</span>'
+        +'<span>↓'+escapeHtml(dl)+'</span>'
         +'</div>'
         +rightsHtml+sourceHtml+geoHtml
         +'</div>';
@@ -3406,97 +3375,27 @@ function initShareUi(){
     if(closeBtn)closeBtn.addEventListener('click',close);
     if(modal)modal.addEventListener('click',function(e){if(e.target===this)close();});
 }
-// O.3 解析并渲染（autoPlay 传 false 时加载后不自动播放）
-function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay){
-        if(origin!=='online')currentSongId='';
-    try{
-        if(isPlaying)stopPreview();
-        currentFileOrigin=(origin==='online')?'online':'local';
-        apiUpdateUploadBox();
-        currentFileArrayBuffer=arrayBuffer;
-        currentFileType=fileType;
-        const pureName=String(fileName).split('/').pop().split('\\').pop();
-        originalFileName=stripFileExt(pureName)||'song';
-        var enableSnap=document.getElementById('enableSnap');
-        if(fileType==='midi'){
-            enableSnap.disabled=false;
-            processMidi(arrayBuffer,enableSnap.checked);
-        }else{
-            enableSnap.disabled=true;
-            var result;
-            if(fileType==='nbs'){
-                result=parseNBS(arrayBuffer);
-                result.timePerTick=(result.tempo>0)?1000/result.tempo:50;
-                result.songName=result.songName||'';
-            }else if(fileType==='cbnd'){
-                result=parseCBND(arrayBuffer);
-                result.timePerTick=(result.tempo>0)?1000/result.tempo:50;
-                result.songName=t("7e63");
-            }else{
-                reportError(t("119c"),{el:'stats'});
-                return;
-            }
-            if(!result||!result.notes||result.notes.length===0){
-                reportError(t("08f4"),{el:'stats'});
-                return;
-            }
-            currentNotes=result.notes;
-            currentSongName=result.songName||'';
-            currentSongAuthor=result.songAuthor||'';
-            currentLoop=(result.loop&&result.loop.enabled)?{enabled:true,startTick:result.loop.startTick|0,totalLoops:result.loop.totalLoops|0,songLength:result.songLength|0}:null;
-            var octaveShift=parseInt(document.getElementById('octaveShift').value);
-            var mode=document.querySelector('input[name="soundMode"]:checked').value;
-            var isHarpOrCustom=(mode==='harp'||mode==='custom');
-            var customSoundKey=null;
-            if(mode==='custom')customSoundKey=sanitizeCustomSound(document.getElementById('customSoundInput').value);
-            renderResults(result.notes,result.songLength,currentSongName,octaveShift,isHarpOrCustom,result.timePerTick,customSoundKey);
-        }
-        if(autoPlay!==false&&previewNotes&&previewNotes.length>0)setTimeout(()=>{startPreview();},100);
-    }catch(e){
-        const shortName=String(fileName||'').split('/').pop().split('\\').pop();
-        const msg=(e&&e.message)?e.message:String(e);
-        console.error(t("395f",{name:fileName}),e);
-        document.getElementById('stats').innerHTML='<span class="error">'+ICON_ERROR+' '+t("a983")+'<br>'+t("f986")+escapeHtml(shortName)+'<br>'+t("dd64")+escapeHtml(msg)+'</span>';
-        showToast(t("88fc")+msg,'error');
-    }
-}
-// O.4 歌单弹窗事件
+// O.5 可选在线功能。未加载客户端时本地导入、试听与导出照常工作。
 function initApiPanel(){
-    apiLoadConfig();
-    const btnUp=document.getElementById('apiUploadBtn');
-    if(btnUp)btnUp.addEventListener('click',function(){apiUploadCurrentSong();});
-    const nameEl=document.getElementById('apiUploadName');
-    if(nameEl){
-        nameEl.addEventListener('input',function(){apiUploadNameDirty=true;});
-        apiSyncUploadName();
-    }
-    apiHookFileNameChange();
-    const statsEl=document.getElementById('stats');
-    if(statsEl&&typeof MutationObserver!=='undefined'){
-        new MutationObserver(function(){apiSyncUploadName();})
-            .observe(statsEl,{childList:true,subtree:true,characterData:true});
-    }
-    const openBtnEl=document.getElementById('openPlaylistBtn');
-    if(openBtnEl)openBtnEl.addEventListener('click',function(){
-        setTimeout(apiSyncUploadName,60);
+    if(typeof CBNoteLibrary==='undefined')return;
+    let storage=null;
+    try{storage=sessionStorage;}catch(_){}
+    apiClient=CBNoteLibrary.createClient({storage});
+    apiPages=CBNoteLibrary.createLatest();
+    apiProbe=CBNoteLibrary.createLatest();
+    apiRights=CBNoteLibrary.DEFAULT_RIGHTS;
+    window.addEventListener('cbnote:file-loaded',apiOnFileLoaded);
+    window.addEventListener('online',loadPlaylist);
+    window.addEventListener('offline',function(){
+        apiProbe.cancel();
+        apiSetOnline(false);
     });
-    const stEl=document.getElementById('apiUploadSourceType');
-    if(stEl)stEl.addEventListener('change',apiSyncSourceRow);
+    document.getElementById('apiUploadBtn').addEventListener('click',apiUploadCurrentSong);
+    document.getElementById('apiUploadSourceType').addEventListener('change',apiSyncSourceRow);
     apiSyncSourceRow();
-    apiHookPager();
+    initPlaylistEvents();
     apiInitSortBar();
-}
-function initPlaylistEvents(){
-    document.getElementById('openPlaylistBtn').addEventListener('click',function(){
-        const modal=document.getElementById('playlistModal');
-        modal.classList.remove('hidden');
-        document.body.style.overflow='hidden';
-        apiRenderPage(1).catch(function(e){console.warn(t("811c"),e);});
-    },true);
-    document.getElementById('closePlaylistBtn').addEventListener('click',function(){
-        document.getElementById('playlistModal').classList.add('hidden');
-        document.body.style.overflow='';
-    },true);
+    plHookResize();
 }
 // P 复制弹窗
 function initImportCanvas(){
@@ -6310,250 +6209,18 @@ async function doExportRedstone(kind){
         downloadBlobBytes(w.bytes,base+'_redstone.mcworld');
     }
 }
-// W 在线歌单 API 客户端
-const DEFAULT_API_BASE='https://api.c.zero0.asia';
-let apiBase=DEFAULT_API_BASE;
-let apiOnline=null;
-let currentFileOrigin='';
+// W 在线歌单的页面状态和事件。HTTP、协议校验、缓存由 CBNoteLibrary 管理。
+let apiClient=null,apiPages=null,apiProbe=null;
+let apiOnline=null,apiLastError=null;
 let apiQuotaTimer=null;
-let apiLastError='';
-let apiLastErrorRaw=null;
-const API_TIMEOUT_MS=2500;
-const API_REQ_TIMEOUT_MS=8000;
-// W.1 配置与状态
-function apiLoadConfig(){
-    try{
-        localStorage.removeItem('cbnd_api_enabled');
-        localStorage.removeItem('cbnd_api_base');
-    }catch(_){}
-}
-async function apiFetch(path,opts,timeoutMs){
-    const ms=timeoutMs||API_REQ_TIMEOUT_MS;
-    const url=apiBase.replace(/\/+$/,'')+path;
-    const init=Object.assign({cache:'no-store'},opts||{});
-    const hasAbort=(typeof AbortController!=='undefined');
-    if(hasAbort){
-        const ctrl=new AbortController();
-        init.signal=ctrl.signal;
-        const timer=setTimeout(function(){try{ctrl.abort();}catch(_){}} ,ms);
-        try{
-            return await fetch(url,init);
-        }finally{
-            clearTimeout(timer);
-        }
-    }
-    let timer=null;
-    const timeoutPromise=new Promise(function(_,reject){
-        timer=setTimeout(function(){
-            const e=new Error(t("64eb")+ms+'ms）');
-            e.name='TimeoutError';
-            reject(e);
-        },ms);
-    });
-    try{
-        return await Promise.race([fetch(url,init),timeoutPromise]);
-    }finally{
-        if(timer)clearTimeout(timer);
-    }
-}
-let apiHealthCount=null;
-async function apiProbe(){
-    if(!apiBase){apiOnline=false;return false;}
-    try{
-        const r=await apiFetch('/api/health',null,API_TIMEOUT_MS);
-        if(!r.ok)await apiThrowForResponse(r);
-        const j=await r.json();
-        if(!j||j.ok!==true||typeof j.count!=='number')throw new Error(apiErrText(j&&j.error,r.status));
-        apiOnline=true;
-        apiLastError='';
-        apiLastErrorRaw=null;
-        apiHealthCount=j.count;
-        return true;
-    }catch(e){
-        apiOnline=false;
-        apiHealthCount=null;
-        apiLastErrorRaw=e;
-        const nm=(e&&e.name)||'';
-        apiLastError=(nm==='AbortError'||nm==='TimeoutError')
-            ?t("1bb5")
-            :String((e&&e.message)||e);
-        return false;
-    }
-}
-function apiToPlaylistItem(s,idx){
-    return {
-        index:idx+1,
-        name:s.name,
-        file:apiBase.replace(/\/+$/,'')+'/api/download/'+encodeURIComponent(s.id),
-        type:'cbnd',
-        durationSec:s.sec,
-        instrumentGroups:(s.group!=null?s.group:0),
-        tempo:(s.tempo!=null?s.tempo:20),
-        supportsLoop:(s.loop===true),
-        downloads:(s.downloads||0),
-        geo:s.geo||'',
-        sourceType:(s.sourceType!=null?s.sourceType:null),
-        licenseType:(s.licenseType!=null?s.licenseType:null),
-        source:(s.source!=null?String(s.source):''),
-        apiId:s.id
-    };
-}
-let apiPageCache={};
-let apiTotal=0;
-let apiTotalPages=1;
-const API_ETAG_KEY='cbnd_api_etag_v1';
-let apiEtagStore=null;
-function apiEtagLoad(){
-    if(apiEtagStore)return apiEtagStore;
-    try{
-        const raw=sessionStorage.getItem(API_ETAG_KEY);
-        apiEtagStore=raw?JSON.parse(raw):{};
-    }catch(_){
-        apiEtagStore={};
-    }
-    return apiEtagStore;
-}
-function apiEtagSave(){
-    try{
-        const store=apiEtagLoad();
-        const keys=Object.keys(store);
-        if(keys.length>60){
-            for(const k of keys.slice(0,keys.length-60))delete store[k];
-        }
-        sessionStorage.setItem(API_ETAG_KEY,JSON.stringify(store));
-    }catch(_){}
-}
-async function apiFetchJsonCached(url){
-    const store=apiEtagLoad();
-    const hit=store[url];
-    const init={};
-    if(hit&&hit.etag){
-        init.headers={'If-None-Match':hit.etag};
-    }
-    let r;
-    try{
-        r=await apiFetch(url,init);
-    }catch(e){
-        if(hit&&hit.body)return hit.body;
-        throw e;
-    }
-    if(r.status===304){
-        if(hit&&hit.body)return hit.body;
-        r=await apiFetch(url);
-    }
-    if(!r.ok)await apiThrowForResponse(r);
-    const j=await r.json();
-    const etag=r.headers.get('ETag');
-    if(etag){
-        store[url]={etag:etag,body:j};
-        apiEtagSave();
-    }else{
-        if(store[url]){delete store[url];apiEtagSave();}
-    }
-    return j;
-}
-let apiFingerprints={};
-const API_FP_KEY='cbnd_api_fp_v1';
-function apiFpLoad(){
-    if(apiFingerprints&&Object.keys(apiFingerprints).length)return apiFingerprints;
-    try{
-        const raw=sessionStorage.getItem(API_FP_KEY);
-        apiFingerprints=raw?JSON.parse(raw):{};
-    }catch(_){apiFingerprints={};}
-    return apiFingerprints;
-}
-function apiFpSave(){
-    try{
-        const s=apiFpLoad();
-        const keys=Object.keys(s);
-        if(keys.length>80){for(const k of keys.slice(0,keys.length-80))delete s[k];}
-        sessionStorage.setItem(API_FP_KEY,JSON.stringify(s));
-    }catch(_){}
-}
-function apiFpGet(url){
-    const s=apiFpLoad();
-    return s[url]||null;
-}
-function apiFpSet(url,fp){
-    if(!fp)return;
-    const s=apiFpLoad();
-    s[url]=fp;
-    apiFpSave();
-}
-function apiPageFromJson(j,page,size){
-    if(!j||j.ok!==true||!Array.isArray(j.items))throw new Error(apiErrText(j&&j.error));
-    const base=(page-1)*size;
-    return {
-        items:j.items.map((s,i)=>apiToPlaylistItem(s,base+i)),
-        total:j.total||0,
-        totalPages:j.totalPages||1,
-    };
-}
-function apiPageCacheKey(page,size,query){
-    const q=(query===undefined)?apiQuery:query;
-    return page+'_'+size+'_'+(q?('q:'+q):'')+'_'+apiSortQS();
-}
-async function apiFetchPageSmart(url,page,onLocal){
-    const size=apiPageSize;
-    const query=apiQuery;
-    const cached=apiPageCache[apiPageCacheKey(page,size,query)];
-    if(cached){
-        if(onLocal)onLocal(cached);
-        const fp=apiFpGet(url);
-        apiRevalidatePage(url,page,size,fp,query).catch(function(){});
-        return Object.assign({},cached,{revalidated:true});
-    }
-    const j=await apiFetchJsonCached(url);
-    const out=apiPageFromJson(j,page,size);
-    if(page<=(out.totalPages||1))apiCachePage(page,size,out,query);
-    if(j&&j.sha256)apiFpSet(url,j.sha256);
-    return Object.assign({},out,{revalidated:false});
-}
-async function apiRevalidatePage(url,page,size,fp,query){
-    const bust=url+(url.indexOf('?')>=0?'&':'?')+'sha256='+encodeURIComponent(fp||'');
-    let j;
-    try{
-        j=await apiFetchJsonCached(bust);
-    }catch(_){
-        return;
-    }
-    if(!j||j.ok!==true)return;
-    if(j.unchanged===true){
-        return;
-    }
-    const out=apiPageFromJson(j,page,size);
-    if(page<=(out.totalPages||1))apiCachePage(page,size,out,query);
-    if(j.sha256)apiFpSet(url,j.sha256);
-    if(apiCurPage===page&&apiQuery===(query||'')){
-        apiPaintPage(page,out);
-    }
-}
-function apiCachePage(page,size,out,query){
-    const key=apiPageCacheKey(page,size,query);
-    apiCachePage_order=apiCachePage_order||[];
-    if(!apiPageCache[key]){
-        apiCachePage_order.push(key);
-        while(apiCachePage_order.length>30){
-            const old=apiCachePage_order.shift();
-            delete apiPageCache[old];
-        }
-    }
-    apiPageCache[key]=out;
-}
-let apiCachePage_order=[];
-// W.2 API 专属分页器
-let apiMode=false;
-let apiCurPage=1;
-let apiPageSize=10;
-let apiQuery='';
-const API_SORT_FIELDS=['id','time','name','duration','group','downloads'];
-let apiSort='time';
-let apiOrder='desc';
+let apiCurPage=1,apiQuery='',apiSort='time',apiOrder='desc';
+let apiDisplayedPage=null,apiSearchTimer=null,playlistDownload=null;
+// W.1 分页和排序
 function apiLoadSort(){
     try{
         const s=localStorage.getItem('cbnd_api_sort');
         const o=localStorage.getItem('cbnd_api_order');
-        if(s&&API_SORT_FIELDS.indexOf(s)>=0)apiSort=s;
+        if(s&&CBNoteLibrary.SORT_FIELDS.includes(s))apiSort=s;
         if(o==='desc'||o==='asc')apiOrder=o;
     }catch(_){}
 }
@@ -6562,9 +6229,6 @@ function apiSaveSort(){
         localStorage.setItem('cbnd_api_sort',apiSort);
         localStorage.setItem('cbnd_api_order',apiOrder);
     }catch(_){}
-}
-function apiSortQS(){
-    return '&sort='+encodeURIComponent(apiSort)+'&order='+encodeURIComponent(apiOrder);
 }
 const PL_SOURCE_LABEL={
     1:'f1f9',2:'a3bc',3:'aaef',4:'487f'
@@ -6590,69 +6254,71 @@ let plResizeTimer=null;
 let plLastSize=0;
 function plHookResize(){
     const modal=document.getElementById('playlistModal');
-    if(!modal)return;
     function onResize(){
         if(modal.classList.contains('hidden'))return;
         clearTimeout(plResizeTimer);
+        if(plCalcPageSize()!==plLastSize)apiPages.cancel();
         plResizeTimer=setTimeout(function(){
-            if(!apiMode)return;
-            const size=plCalcPageSize();
-            if(size===plLastSize)return;
-            plLastSize=size;
-            apiPageSize=size;
-            apiCurPage=1;
-            apiRenderPage(1).catch(function(){});
+            if(plCalcPageSize()!==plLastSize)apiRenderPage(1);
         },200);
     }
     window.addEventListener('resize',onResize);
     window.addEventListener('orientationchange',onResize);
 }
 async function apiRenderPage(page){
-    const listEl=document.getElementById('playlistList');
-    if(!listEl)return;
-    const modal=document.getElementById('playlistModal');
-    if(modal&&modal.classList.contains('hidden'))return;
-    if(page<1)page=1;
-    const query=apiQuery;
-    const size=plCalcPageSize();
-    apiPageSize=size;
-    plLastSize=size;
-    const url=query
-        ?('/api/search?q='+encodeURIComponent(query)+'&page='+page+'&size='+size+apiSortQS())
-        :('/api/songs?page='+page+'&size='+size+apiSortQS());
-    let result;
+    if(document.getElementById('playlistModal').classList.contains('hidden'))return;
+    const size=plLastSize=plCalcPageSize();
+    const params={page,size,query:apiQuery,sort:apiSort,order:apiOrder};
+    let cached;
     try{
-        result=await apiFetchPageSmart(url,page,function(out){
-            if(apiQuery===query)apiPaintPage(page,out);
-        });
+        const result=await apiPages.run(signal=>apiClient.page(params,{
+            signal,
+            onCached(data){
+                cached=data;
+                apiPaintPage(params,data);
+            }
+        }));
+        if(result.stale){
+            apiSetOnline(false);
+            return;
+        }
+        if(!apiOnline)apiSetOnline(true);
+        if(page>result.totalPages&&!result.items.length&&result.total){
+            return apiRenderPage(result.totalPages);
+        }
+        if(result!==cached)apiPaintPage(params,result);
     }catch(e){
-        if(apiQuery!==query)return;
-        const raw=String((e&&e.message)||e);
-        const dead=isApiUnreachable(e);
-        listEl.innerHTML='<div style="color:var(--text-error); padding:20px; text-align:center;">'
-            +t("8486")+escapeHtml(raw)+'</div>';
-        showToast(dead?API_DEAD_MSG:(t("8486")+raw),'error');
-        return;
+        if(e.kind==='cancelled')return;
+        if(e.kind==='network'||e.kind==='timeout')apiSetOnline(false,e);
+        const message=t("8486")+apiErrorMessage(e);
+        if(apiDisplayedPage){
+            // 失败时保留上一页，并恢复与它匹配的查询、排序和页码。
+            const prev=apiDisplayedPage.params;
+            apiQuery=prev.query;
+            apiSort=prev.sort;
+            apiOrder=prev.order;
+            document.getElementById('playlistSearch').value=apiQuery;
+            document.getElementById('apiSortField').value=apiSort;
+            document.getElementById('playlistJump').value=apiCurPage;
+            apiRefreshSortDir();
+            apiSaveSort();
+        }else{
+            document.getElementById('playlistList').textContent=message;
+        }
+        showToast(message,'error');
     }
-    if(apiQuery!==query)return;
-    if(page>result.totalPages)page=result.totalPages;
-    apiCurPage=page;
-    if(!result.revalidated){
-        apiPaintPage(page,result);
-    }
-    apiTotal=result.total;
-    apiTotalPages=result.totalPages;
 }
-function apiPaintPage(page,data){
+function apiPaintPage(params,data){
     const listEl=document.getElementById('playlistList');
-    if(!listEl)return;
+    apiDisplayedPage={params,data};
+    let page=params.page;
     const items=data.items||[];
     const totalPages=data.totalPages||1;
     if(page>totalPages)page=totalPages;
     apiCurPage=page;
     if(items.length===0){
         listEl.innerHTML='<div style="color:var(--text-muted); padding:20px; text-align:center;">'
-            +(apiQuery?t("59b8")+'<br><span style="font-size:12px;color:var(--text-secondary);">'+t("0362")+'</span>':t("9380"))+'</div>';
+            +(params.query?t("59b8")+'<br><span style="font-size:12px;color:var(--text-secondary);">'+t("0362")+'</span>':t("9380"))+'</div>';
     }else{
         listEl.innerHTML=items.map(function(song){
             const dur=song.durationSec!=null?fmtDuration(song.durationSec):'--:--';
@@ -6676,22 +6342,22 @@ function apiPaintPage(page,data){
                 ?'<div class="pl-card-source" title="'+escapeHtml(t("af7b")+': '+srcText)+'">'
                     +escapeHtml(t("61e2"))+': '+escapeHtml(srcText)+'</div>'
                 :'';
-            const tip=song.name+'　ID '+song.apiId
+            const tip=song.name+'　ID '+song.id
                 +(song.geo?'\n'+String(t("cab1",{where:song.geo})).trim():'');
             const geoText=(song.geo!=null)?String(song.geo).trim():'';
             const geoHtml=geoText
                 ?'<div class="pl-card-geo">'+escapeHtml(String(t("cab1",{where:geoText})).trim())+'</div>'
                 :'';
-            return '<div class="playlist-item" data-file="'+escapeHtml(song.file)+'" data-type="cbnd"'
+            return '<div class="playlist-item" data-id="'+escapeHtml(song.id)+'" data-type="cbnd"'
                 +' data-name="'+escapeHtml(song.name)+'"'
                 +' title="'+escapeHtml(tip)+'">'
-                +'<div class="pl-card-head"><span>#'+escapeHtml(String(song.apiId))+'</span>'+loopTag+'</div>'
+                +'<div class="pl-card-head"><span>#'+escapeHtml(String(song.id))+'</span>'+loopTag+'</div>'
                 +'<div class="pl-card-name">'+escapeHtml(song.name)+'</div>'
                 +'<div class="pl-card-meta">'
                 +'<span>'+escapeHtml(dur)+'</span>'
                 +'<span>'+escapeHtml(String(group))+' CB</span>'
                 +'<span>'+escapeHtml(String(tempo))+' t/s</span>'
-                +'<span>↓'+dl+'</span>'
+                +'<span>↓'+escapeHtml(dl)+'</span>'
                 +'</div>'
                 +rightsHtml
                 +sourceHtml
@@ -6718,11 +6384,12 @@ function apiPaintPage(page,data){
                 }
                 const sel=window.getSelection&&window.getSelection();
                 if(sel&&String(sel.toString()).trim()!=='')return;
-                const nm=this.getAttribute('data-name');
-                if(nm)apiLastLoadedName=nm;
-                loadSongFromPlaylist(this.dataset.file,this.dataset.type,nm);
-                document.getElementById('playlistModal').classList.add('hidden');
-                document.body.style.overflow='';
+                const load=playlistDownload=beginFileLoad();
+                loadOnlineSong(this.dataset.id,this.dataset.name,false,load).then(function(loaded){
+                    if(load!==playlistDownload)return;
+                    playlistDownload=null;
+                    if(loaded)closePlaylist();
+                });
             });
         });
     }
@@ -6740,76 +6407,52 @@ function fmtDuration(sec){
     const m=Math.floor(sec/60), s=Math.round(sec%60);
     return m+':'+String(s).padStart(2,'0');
 }
-async function apiRenderRandom(){
-    try{
-        const r=await apiFetch('/api/random?count=5');
-        if(!r.ok)await apiThrowForResponse(r);
-        const j=await r.json();
-        if(!j||j.ok!==true)throw new Error(apiErrText(j&&j.error,r.status));
-        const arr=j.data||j.items||[];
-        if(!arr.length)throw new Error(t("0927"));
-        renderLatestSongs(arr.map(apiToPlaylistItem));
-    }catch(e){
-        console.warn(t("e4a8"),e);
+function closePlaylist(){
+    if(playlistDownload&&playlistDownload===activeFileLoad){
+        if(playlistDownload.abort)playlistDownload.abort();
+        activeFileLoad=null;
     }
+    playlistDownload=null;
+    apiPages.cancel();
+    clearTimeout(apiSearchTimer);
+    clearTimeout(plResizeTimer);
+    document.getElementById('playlistModal').classList.add('hidden');
+    document.body.style.overflow='';
 }
-async function apiSearch(keyword){
-    apiQuery=String(keyword||'').trim();
-    apiCurPage=1;
-    await apiRenderPage(1);
-}
-function apiHookPager(){
-    const prev=document.getElementById('playlistPrev');
-    const next=document.getElementById('playlistNext');
-    const jumpBtn=document.getElementById('playlistJumpBtn');
-    const jump=document.getElementById('playlistJump');
-    const search=document.getElementById('playlistSearch');
-    function hook(el,handler){
-        if(!el)return;
-        el.addEventListener('click',function(e){
-            if(!apiMode)return;
-            e.stopImmediatePropagation();
-            e.preventDefault();
-            handler(e);
-        },true);
-    }
-    hook(prev,function(){if(apiCurPage>1)apiRenderPage(apiCurPage-1);});
-    hook(next,function(){apiRenderPage(apiCurPage+1).catch(function(){});});
-    hook(jumpBtn,function(){
-        const v=parseInt(jump&&jump.value);
-        if(v>=1)apiRenderPage(v).catch(function(){});
+function initPlaylistEvents(){
+    document.getElementById('openPlaylistBtn').addEventListener('click',function(){
+        document.getElementById('playlistModal').classList.remove('hidden');
+        document.body.style.overflow='hidden';
+        document.getElementById('playlistSearch').value=apiQuery;
+        apiRenderPage(apiCurPage);
     });
-    const openBtn=document.getElementById('openPlaylistBtn');
-    if(openBtn){
-        openBtn.addEventListener('click',function(e){
-            if(!apiMode)return;
-            e.stopImmediatePropagation();
-            e.preventDefault();
-            const searchEl=document.getElementById('playlistSearch');
-            if(searchEl)searchEl.value=apiQuery;
-            const modal=document.getElementById('playlistModal');
-            if(modal)modal.classList.remove('hidden');
-            document.body.style.overflow='hidden';
-            apiRenderPage(apiCurPage||1).catch(function(err){
-                console.warn(t("f75f"),err);
-            });
-        },true);
+    document.getElementById('closePlaylistBtn').addEventListener('click',closePlaylist);
+    document.getElementById('playlistPrev').addEventListener('click',function(){
+        if(apiCurPage>1)apiRenderPage(apiCurPage-1);
+    });
+    document.getElementById('playlistNext').addEventListener('click',function(){
+        apiRenderPage(apiCurPage+1);
+    });
+    document.getElementById('playlistJumpBtn').addEventListener('click',function(){
+        const page=parseInt(document.getElementById('playlistJump').value,10);
+        if(page>=1)apiRenderPage(page);
+    });
+    const search=document.getElementById('playlistSearch');
+    function submitSearch(){
+        clearTimeout(apiSearchTimer);
+        apiQuery=search.value.trim();
+        apiRenderPage(1);
     }
-    if(search){
-        search.addEventListener('input',function(e){
-            if(!apiMode)return;
-            e.stopImmediatePropagation();
-            const kw=this.value;
-            clearTimeout(apiSearchTimer);
-            apiSearchTimer=setTimeout(function(){apiSearch(kw).catch(function(){});},250);
-        },true);
-        search.addEventListener('keydown',function(e){
-            if(!apiMode)return;
-            if(e.key==='Enter'){e.stopImmediatePropagation();}
-        },true);
-    }
+    search.addEventListener('input',function(){
+        // 输入已经改变，防抖等待期间也不能让旧响应覆盖列表。
+        apiPages.cancel();
+        clearTimeout(apiSearchTimer);
+        apiSearchTimer=setTimeout(submitSearch,250);
+    });
+    search.addEventListener('keydown',function(e){
+        if(e.key==='Enter'&&!e.isComposing)submitSearch();
+    });
 }
-let apiSearchTimer=null;
 function apiRefreshSortDir(){
     const btn=document.getElementById('apiSortDir');
     if(btn)btn.textContent=(apiOrder==='desc'?t("cf0a"):t("7171"));
@@ -6820,102 +6463,62 @@ function apiInitSortBar(){
     const dirBtn=document.getElementById('apiSortDir');
     if(!bar||!sel||!dirBtn)return;
     apiLoadSort();
-    function syncUI(){
-        sel.value=(API_SORT_FIELDS.indexOf(apiSort)>=0)?apiSort:API_SORT_FIELDS[0];
-        dirBtn.textContent=(apiOrder==='desc'?t("cf0a"):t("7171"));
-    }
-    syncUI();
-    sel.addEventListener('change',function(){
-        if(!apiMode)return;
-        apiSort=this.value;
+    sel.value=apiSort;
+    apiRefreshSortDir();
+    function applySort(){
+        clearTimeout(apiSearchTimer);
+        apiQuery=document.getElementById('playlistSearch').value.trim();
         apiSaveSort();
-        syncUI();
-        apiCurPage=1;
-        apiRenderPage(1).catch(function(){});
+        apiRefreshSortDir();
+        apiRenderPage(1);
+    }
+    sel.addEventListener('change',function(){
+        apiSort=this.value;
+        applySort();
     });
     dirBtn.addEventListener('click',function(){
-        if(!apiMode)return;
-        apiOrder=(apiOrder==='desc'?'asc':'desc');
-        apiSaveSort();
-        syncUI();
-        apiCurPage=1;
-        apiRenderPage(1).catch(function(){});
+        apiOrder=apiOrder==='desc'?'asc':'desc';
+        applySort();
     });
 }
-function apiToggleSortBar(){
-    const bar=document.getElementById('apiSortBar');
-    if(!bar)return;
-    bar.style.display=apiMode?'flex':'none';
+// W.2 服务状态和随机推荐。空库仍可使用搜索与投稿。
+function apiSetOnline(online,error=null){
+    apiOnline=online;
+    apiLastError=error;
+    document.getElementById('apiSortBar').style.display=online||apiDisplayedPage?'flex':'none';
+    updatePlaylistSource(online?new URL(apiClient.baseUrl).host:'');
+    apiRenderStatus();
 }
-let apiUploadNameDirty=false;
-let apiLastLoadedName='';
-function apiSyncUploadName(){
-    const el=document.getElementById('apiUploadName');
-    if(!el)return;
-    if(apiUploadNameDirty)return;
-    const src=String(apiLastLoadedName||originalFileName||'').trim();
-    if(!src)return;
-    let clean=stripFileExt(src);
-    if(!clean||/^\d+$/.test(clean))return;
-    el.value=clean;
-}
-let apiRawHandleFile=null;
-function apiHookFileNameChange(){
-    if(typeof handleFile==='function'&&!apiRawHandleFile){
-        apiRawHandleFile=handleFile;
-        handleFile=function(arrayBuffer,fileType){
-            apiSyncUploadName();
-            const ret=apiRawHandleFile.apply(this,arguments);
-            apiSyncUploadName();
-            apiUpdateUploadBox();
-            return ret;
-        };
-    }
-    const fileInput=document.getElementById('fileInput');
-    if(fileInput&&!fileInput.__apiNameHooked){
-        fileInput.__apiNameHooked=true;
-        fileInput.addEventListener('change',function(){
-            apiLastLoadedName='';
-            currentFileOrigin='local';
-            apiUpdateUploadBox();
-            Promise.resolve().then(apiSyncUploadName);
-        });
-    }
-}
-// W.3 分页/搜索接管
-async function apiOrFallbackLoad(){
-    const online=await apiProbe();
-    if(online){
-        try{
-            const total=apiHealthCount;
-            if(total===null){
-                throw new Error(t("0c62"));
-            }
-            if(total>0){
-                apiMode=true;
-                apiToggleSortBar();
-                apiCurPage=1;
-                apiQuery='';
-                const search=document.getElementById('playlistSearch');
-                if(search)search.value='';
-                await apiRenderRandom();
-                updatePlaylistSource('api.c.zero0.asia');
-                apiRenderStatus(true);
-                return true;
-            }
-            apiLastError=t("15d0");
-        }catch(e){
-            apiLastError=String((e&&e.message)||e);
-            apiLastErrorRaw=e;
-            console.warn(t("811c"),e);
+async function loadPlaylist(){
+    try{
+        const {count}=await apiProbe.run(signal=>apiClient.health({signal}));
+        apiSetOnline(true);
+        if(!count){
+            renderLatestSongs([]);
+            return;
         }
+        try{
+            renderLatestSongs(await apiProbe.run(signal=>apiClient.random(5,{signal})));
+        }catch(e){
+            if(e.kind==='cancelled')return;
+            if(!lastLatestSongs)renderLatestSongs([]);
+            console.warn(t("e4a8"),e);
+        }
+    }catch(e){
+        if(e.kind==='cancelled')return;
+        apiSetOnline(false,e);
+        if(!lastLatestSongs)renderLatestSongs([]);
+        showToast(t("42b8")+apiErrorMessage(e),'error');
     }
-    apiMode=false;
-    apiToggleSortBar();
-    apiRenderStatus(false);
-    showToast(isApiUnreachable(apiLastErrorRaw||apiLastError)?API_DEAD_MSG
-        :(apiLastError?(t("42b8")+apiLastError):API_DEAD_MSG),'error');
-    return false;
+}
+// W.3 导入成功通知和投稿区
+function apiOnFileLoaded(event){
+    pendingShareSong=null;
+    const name=event.detail.name;
+    document.getElementById('apiUploadName').value=/^\d+$/.test(name)?'':name;
+    document.getElementById('apiUploadStatus').textContent='';
+    apiResetRights();
+    apiUpdateUploadBox();
 }
 function apiUpdateUploadBox(){
     const box=document.getElementById('apiUploadBox');
@@ -6958,16 +6561,17 @@ function apiStopQuotaCountdown(){
         apiQuotaTimer=null;
     }
 }
-function apiRenderStatus(online){
+function apiRenderStatus(){
+    if(apiOnline===null)return;
     apiUpdateUploadBox();
     const el=document.getElementById('apiStatus');
     if(!el)return;
-    if(online){
+    if(apiOnline){
         el.innerHTML='';
         el.style.display='none';
         return;
     }
-    const why=apiLastError?t("f6d1",{why:escapeHtml(apiLastError)}):'';
+    const why=apiLastError?t("f6d1",{why:escapeHtml(apiErrorMessage(apiLastError))}):'';
     el.style.display='';
     el.innerHTML='<span style="color:var(--text-muted);">'+t("82d8")+why+'</span>';
 }
@@ -6976,66 +6580,34 @@ function apiBuildCBNDBytes(){
     const cmds=(currentPlatform==='bedrock')?lastChainCmds:generateChainCmdsForPlatform('bedrock');
     if(!cmds||cmds.length===0)throw new TypeError(t("915d"));
     const tempo=Math.min(255,Math.round(1000/previewTimePerTick));
-    const binary=exportToCBND(cmds,tempo);
+    // 基线编码器会写回 cmd.key。只向它传副本，保持投稿前后的页面缓存一致。
+    const binary=exportToCBND(cmds.map(cmd=>({...cmd})),tempo,currentLoop);
     if(!binary||binary.length===0)throw new TypeError(t("cc9b"));
     return binary;
 }
-// W.4.0 来源属性 / 许可协议
-const RIGHTS_FALLBACK={sourceMaxLen:200,sourceRequiredFor:[2,4]};
-let apiRights={sourceMaxLen:RIGHTS_FALLBACK.sourceMaxLen,sourceRequiredFor:RIGHTS_FALLBACK.sourceRequiredFor.slice()};
-let apiRightsLoaded=false;
-function apiRightsRequired(typeVal){
-    return apiRights.sourceRequiredFor.indexOf(Number(typeVal))>=0;
-}
+// W.4 来源与许可。规则拉取失败沿用默认值，下次展示或提交时可重试。
+let apiRights=null,apiRightsRequest=null;
 function apiSyncSourceRow(){
     const sel=document.getElementById('apiUploadSourceType');
     const row=document.getElementById('apiUploadSourceRow');
     const input=document.getElementById('apiUploadSource');
-    if(!sel||!row||!input)return;
     const chosen=sel.value!=='';
     row.style.display=chosen?'flex':'none';
     input.maxLength=apiRights.sourceMaxLen;
+    input.required=apiRights.sourceRequiredFor.includes(Number(sel.value));
+    input.placeholder=apiRights.sourceRequiredFor.join(',')==='2,4'?t("0969"):t("af7b")+(input.required?' *':'');
     input.disabled=!chosen;
 }
-async function apiLoadRights(){
-    if(apiRightsLoaded)return;
-    apiRightsLoaded=true;
-    try{
-        const r=await apiFetch('/api/upload/quota',null,API_REQ_TIMEOUT_MS*2);
-        if(!r.ok)return;
-        const j=await r.json();
-        const rights=j&&j.ok&&j.data&&j.data.rights;
-        if(!rights)return;
-        const maxLen=Number(rights.sourceMaxLen);
-        if(isFinite(maxLen)&&maxLen>0)apiRights.sourceMaxLen=maxLen;
-        if(Array.isArray(rights.sourceRequiredFor)&&rights.sourceRequiredFor.length){
-            apiRights.sourceRequiredFor=rights.sourceRequiredFor.map(Number).filter(function(n){return isFinite(n);});
-        }
-    }catch(_){
+function apiLoadRights(){
+    if(!apiRightsRequest){
+        apiRightsRequest=apiClient.quota().then(function(data){
+            apiRights=data.rights;
+            apiSyncSourceRow();
+        }).catch(function(){
+            apiRightsRequest=null;
+        });
     }
-    apiSyncSourceRow();
-}
-function apiRightsError(msg){
-    const e=new Error(msg);
-    e.rights=true;
-    return e;
-}
-function apiReadRights(){
-    const stEl=document.getElementById('apiUploadSourceType');
-    const ltEl=document.getElementById('apiUploadLicenseType');
-    const srcEl=document.getElementById('apiUploadSource');
-    const st=stEl?String(stEl.value||'').trim():'';
-    const lt=ltEl?String(ltEl.value||'').trim():'';
-    if(!st)throw apiRightsError(t("1ea4"));
-    if(!/^[1-4]$/.test(st))throw apiRightsError(t("422d"));
-    if(!lt)throw apiRightsError(t("a56a"));
-    if(!/^[1-8]$/.test(lt))throw apiRightsError(t("c114"));
-    const sourceType=Number(st);
-    const licenseType=Number(lt);
-    let source=srcEl?String(srcEl.value||'').trim():'';
-    if(apiRightsRequired(sourceType)&&!source)throw apiRightsError(t("4620"));
-    if([...source].length>apiRights.sourceMaxLen)throw apiRightsError(t("5331"));
-    return {sourceType:sourceType,licenseType:licenseType,source:source};
+    return apiRightsRequest;
 }
 function apiResetRights(){
     const stEl=document.getElementById('apiUploadSourceType');
@@ -7046,158 +6618,75 @@ function apiResetRights(){
     if(srcEl)srcEl.value='';
     apiSyncSourceRow();
 }
-// W.4 上传：先构建 CBND，再上传
-async function apiSha256Hex(bytes){
-    const subtle=(typeof crypto!=='undefined'&&crypto.subtle)?crypto.subtle:null;
-    if(subtle){
-        const buf=await subtle.digest('SHA-256',bytes);
-        return Array.from(new Uint8Array(buf))
-            .map(b=>b.toString(16).padStart(2,'0')).join('');
-    }
-    return apiSha256HexFallback(bytes);
-}
-function apiSha256HexFallback(bytes){
-    const K=[
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-    ];
-    let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    const len=bytes.length;
-    const withOne=len+1;
-    const blocks=Math.ceil((withOne+8)/64);
-    const total=blocks*64;
-    const msg=new Uint8Array(total);
-    msg.set(bytes);
-    msg[len]=0x80;
-    const dv=new DataView(msg.buffer);
-    const bitLenHi=Math.floor(len*8/0x100000000);
-    const bitLenLo=(len*8)>>>0;
-    dv.setUint32(total-8,bitLenHi);
-    dv.setUint32(total-4,bitLenLo);
-    const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
-    for(let i=0;i<total;i+=64){
-        const w=new Array(64);
-        for(let t=0;t<16;t++)w[t]=dv.getUint32(i+t*4);
-        for(let t=16;t<64;t++){
-            const s0=rotr(w[t-15],7)^rotr(w[t-15],18)^(w[t-15]>>>3);
-            const s1=rotr(w[t-2],17)^rotr(w[t-2],19)^(w[t-2]>>>10);
-            w[t]=(w[t-16]+s0+w[t-7]+s1)>>>0;
-        }
-        let [a,b,c,d,e,f,g,h]=H;
-        for(let t=0;t<64;t++){
-            const S1=rotr(e,6)^rotr(e,11)^rotr(e,25);
-            const ch=(e&f)^((~e)&g);
-            const temp1=(h+S1+ch+K[t]+w[t])>>>0;
-            const S0=rotr(a,2)^rotr(a,13)^rotr(a,22);
-            const maj=(a&b)^(a&c)^(b&c);
-            const temp2=(S0+maj)>>>0;
-            h=g;g=f;f=e;e=(d+temp1)>>>0;
-            d=c;c=b;b=a;a=(temp1+temp2)>>>0;
-        }
-        H=[(H[0]+a)>>>0,(H[1]+b)>>>0,(H[2]+c)>>>0,(H[3]+d)>>>0,
-           (H[4]+e)>>>0,(H[5]+f)>>>0,(H[6]+g)>>>0,(H[7]+h)>>>0];
-    }
-    return H.map(x=>x.toString(16).padStart(8,'0')).join('');
-}
+// W.5 投稿。校验、查重和上传由客户端完成，页面只读取输入并显示结果。
 async function apiUploadCurrentSong(){
+    const btn=document.getElementById('apiUploadBtn');
+    if(btn.disabled||currentFileOrigin!=='local'||!currentNotes.length)return;
+    const file=currentFileArrayBuffer;
     const statusEl=document.getElementById('apiUploadStatus');
-    const setStatus=(html)=>{if(statusEl)statusEl.innerHTML=html;};
+    function setStatus(text,color='var(--text-muted)'){
+        statusEl.style.color=color;
+        statusEl.textContent=text;
+    }
+    const warning='var(--text-warning,#e0a80d)';
+    btn.disabled=true;
     try{
-        if(!currentNotes||currentNotes.length===0){throw new Error(t("4704"));}
-        setStatus('<span style="color:var(--text-muted);">'+t("6b7b")+'</span>');
-        let binary;
+        setStatus(t("6b7b"));
+        await apiLoadRights();
+        if(file!==currentFileArrayBuffer)return;
+        const rawName=document.getElementById('apiUploadName').value.trim()
+            ||originalFileName.trim()||currentSongName.trim()||'upload';
+        const name=stripFileExt(rawName)||'upload';
+        const fields={
+            sourceType:document.getElementById('apiUploadSourceType').value,
+            licenseType:document.getElementById('apiUploadLicenseType').value,
+            source:document.getElementById('apiUploadSource').value
+        };
+        let bytes;
         try{
-            binary=apiBuildCBNDBytes();
-        }catch(be){
-            throw new TypeError(t("43c2")+String((be&&be.message)||be));
-        }
-        const maxBytes=512*1024;
-        if(binary.length>maxBytes){
-            throw new Error(t("d7f1",{kb:Math.round(binary.length/1024)}));
-        }
-        const nameInput=document.getElementById('apiUploadName');
-        const typedName=nameInput?String(nameInput.value||'').trim():'';
-        const rawName=typedName
-            || String(originalFileName||'').trim()
-            || String(currentSongName||'').trim()
-            || 'upload';
-        const songName=stripFileExt(rawName)||'upload';
-        const rights=apiReadRights();
-        // W.5 上传前预检：本地算 sha256 先问服务端
-        setStatus('<span style="color:var(--text-muted);">'+t("3324")+'</span>');
-        let digest=null;
-        try{
-            digest=await apiSha256Hex(binary);
-            const qr=await apiFetch('/api/upload/check?sha256='+digest,null,8000);
-            if(qr.ok){
-                const qj=await qr.json();
-                if(qj&&qj.ok&&qj.exists){
-                    const dupMsg = qj.where === 'review'
-                        ? t("0288")
-                        : (API_ERR_TEXT[qj.message] || t("0fd0"));
-                    setStatus('<span style="color:var(--text-warning,#e0a80d);">'
-                        +escapeHtml(dupMsg)
-                        +'</span>');
-                    showToast(dupMsg,'warn');
-                    return;
-                }
-            }
-        }catch(_e){
-            digest=null;
-        }
-        setStatus('<span style="color:var(--text-muted);">'+t("24c3",{kb:Math.round(binary.length/1024)})+'</span>');
-        let r;
-        try{
-            const upHeaders={'Content-Type':'application/octet-stream'};
-            if(digest)upHeaders['X-Content-Sha256']=digest;
-            let upUrl='/api/upload?name='+encodeURIComponent(songName+'.cbnd')
-                +'&sourceType='+rights.sourceType
-                +'&licenseType='+rights.licenseType;
-            if(rights.source)upUrl+='&source='+encodeURIComponent(rights.source);
-            r=await apiFetch(upUrl,{
-                method:'POST',
-                headers:upHeaders,
-                body:binary
-            },30000);
+            bytes=apiBuildCBNDBytes();
         }catch(e){
-            const m=(e&&e.name==='AbortError')?t("d40b"):String((e&&e.message)||e);
-            throw new Error(t("1ea3")+m);
+            throw new Error(t("43c2")+e.message);
         }
-        let j=null;
-        try{j=await r.json();}catch(_){}
-        if(!r.ok||!j||j.ok!==true){
-            throw new Error(apiErrDescribe(j&&j.error,r.status));
+        setStatus(t("3324"));
+        const result=await apiClient.submit({name,bytes,...fields},{
+            rights:apiRights,
+            onUploading(){
+                if(file!==currentFileArrayBuffer)throw new CBNoteLibrary.LibraryError('cancelled');
+                setStatus(t("24c3",{kb:Math.round(bytes.length/1024)}));
+            }
+        });
+        if(file!==currentFileArrayBuffer)return;
+        if(result.duplicate){
+            const msg=t(result.where==='review'?'0288':(API_ERR_TEXT[result.message]||'0fd0'));
+            setStatus(msg,warning);
+            showToast(msg,'warn');
+            return;
         }
-        const pending = (j.status==='pending');
-        const songName2 = j.name || songName;
-        if(pending){
-            setStatus('<span style="color:var(--text-warning,#e0a80d);">'+escapeHtml(t("0499",{name:songName2}))+
-                (j.quota?t("7188",{remaining:j.quota.remaining,max:j.quota.maxPerHour}):'')+
-                '<br><span style="color:var(--text-muted);font-size:.9em;">'+
-                escapeHtml(t("ba38",{id:j.id||'-'}))+'</span></span>');
-            showToast(t("82c9",{name:songName2}),'ok');
-            apiResetRights();
+        const quota=result.quota;
+        const remaining=quota?t("7188",{remaining:quota.remaining,max:quota.maxPerHour}):'';
+        const vars={name:result.name};
+        if(result.pending){
+            setStatus(t("0499",vars)+remaining,warning);
+            const note=document.createElement('small');
+            note.style.color='var(--text-muted)';
+            note.textContent=t("ba38",{id:result.id||'-'});
+            statusEl.append(document.createElement('br'),note);
+            showToast(t("82c9",vars),'ok');
         }else{
-            setStatus('<span style="color:var(--text-success);">'+escapeHtml(t("ff50",{name:songName2}))+
-                (j.quota?t("7188",{remaining:j.quota.remaining,max:j.quota.maxPerHour}):'')+'</span>');
-            showToast(t("ff50",{name:songName2}),'ok');
-            apiResetRights();
-            try{
-                await apiRenderPage(1);
-            }catch(_){}
+            setStatus(t("ff50",vars)+remaining,'var(--text-success)');
+            showToast(t("ff50",vars),'ok');
+            apiRenderPage(1);
         }
+        apiResetRights();
     }catch(e){
-        const raw=String((e&&e.message)||e);
-        const dead=isApiUnreachable(e);
-        const shown=e&&e.rights?raw:t("e9f8",{reason:raw});
-        setStatus('<span style="color:var(--text-error);">'+escapeHtml(shown)+'</span>');
-        showToast(dead?API_DEAD_MSG:shown,'error');
+        if(file!==currentFileArrayBuffer||e.kind==='cancelled')return;
+        const reason=apiErrorMessage(e);
+        const shown=e.kind==='validation'?reason:t("e9f8",{reason});
+        setStatus(shown,'var(--text-error)');
+        showToast(shown,'error');
+    }finally{
+        btn.disabled=false;
     }
 }
 </script>
