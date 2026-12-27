@@ -105,7 +105,7 @@ test('文件错误由核心报告，翻译留给调用者', () => {
 
 test('共享预处理结果，不改写冻结的音符、分组、选项和循环', () => {
     const notes = frozen([...noteSet,...noteSet]);
-    const options = frozen({platform:'bedrock',octaveShift:1,soundMode:'custom',customSoundKey:' note.!pling ',
+    const options = frozen({platform:'bedrock',octaveShift:1,soundMode:'custom',customSoundKey:core.sanitizeCustomSound(' note.!pling '),
         enableVelocity:true,scoreboardName:' score-1! ',loop});
     const prepared = frozen(core.prepareNotes(notes,options));
     const before = structuredClone(prepared);
@@ -305,5 +305,43 @@ test('截断轨道和事件、非法变长数或零分辨率不能导入部分 M
         midi([...partial,0,255,1,127]),midi([...partial,0,240,7]),
         midi([...partial,0,144,200,23]),midi([...partial,128,128,128,128,0,144,66,100])]){
         assert.throws(()=>core.parseScore(bufferOf(file),'midi'),{code:'MIDI_INVALID'});
+    }
+});
+
+test('五参数生成器与 compileScore 保留自定义音效的标识符，空值保持竖琴',()=>{
+    const notes=frozen([{instrument:0,tick:0,key:54,velocity:100}]);
+    const groups=frozen(core.groupNotesByInstrumentAndPitch(notes));
+    for(const id of ['harp','note.pling','my_note','my_pack:instrument.note','my-pack:note_2',
+        ' Note_3.a ','x'.repeat(64),'','   ',null,undefined]){
+        const expected=id?.trim()||'note.harp';
+        assert.equal(core.validateCustomSound(id),id?.trim()||'');
+        const legacy=core.generateCommands(groups,0,true,id,false);
+        const modern=core.compileScore(notes,{soundMode:'custom',customSoundKey:id});
+        assert.deepEqual(modern.chainCmds,legacy.chainCmds);
+        assert.equal(legacy.chainCmds[0].sound,expected);
+        assert.equal(legacy.chainCmds[0].cmd,
+            'execute as @a[scores={t=1}] at @s run playsound '+expected+' @s ~ ~ ~ 1 1');
+    }
+    const opts={soundMode:'custom',customSoundKey:'my_pack:instrument.note'};
+    const drums=core.compileScore([{...notes[0],instrument:2}],opts);
+    assert.equal(drums.chainCmds[0].sound,'note.bd');
+    const java=core.compileScore(notes,{...opts,platform:'java'});
+    assert.deepEqual(java.chainCmds,core.compileScore(notes,{platform:'java',soundMode:'harp'}).chainCmds);
+});
+
+test('无效的自定义音效不会被删除字符、截断或拼入命令，网页过滤仍可显式调用',()=>{
+    const notes=frozen([{instrument:0,tick:0,key:54,velocity:100}]);
+    const prepared=frozen(core.prepareNotes(notes));
+    assert.equal(core.sanitizeCustomSound(' note.!pling '),'note.pling');
+    assert.equal(core.sanitizeCustomSound('my_pack:instrument.note'),'mypackinstrument.note');
+    assert.equal(core.sanitizeCustomSound('x'.repeat(65)),'x'.repeat(64));
+    for(const id of [' note.!pling ','note @a','x\nsay hi','x\n','x\t','\0a','a/b','é',
+        'ns:','a:b:c',':name','"name"','a[0]','a;b','x'.repeat(65),42,{},false]){
+        const options=frozen({soundMode:'custom',customSoundKey:id});
+        const error={code:'INVALID_SOUND_ID'};
+        assert.throws(()=>core.validateCustomSound(id),error);
+        assert.throws(()=>core.generateCommands(prepared.groups,0,true,id,false),error);
+        assert.throws(()=>core.compilePrepared(prepared,options),error);
+        assert.throws(()=>core.compileScore(notes,options),error);
     }
 });

@@ -478,7 +478,16 @@ function sanitizeScoreboardName(value){
     const v=String(value==null?'':value).trim().replace(/[^A-Za-z0-9_.+-]/g,'').substring(0,16);
     return v||'t';
 }
+// 原版输入框的过滤规则。核心调用者传入的是完整 ID，不能靠删字符来修复。
 function sanitizeCustomSound(value){return String(value??'').replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
+function validateCustomSound(value){
+    if(value==null)return '';
+    if(typeof value==='string'&&!/[^\x20-\x7e]/.test(value)){
+        const id=value.trim();
+        if(!id||(id.length<=64&&/^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$/.test(id)))return id;
+    }
+    throw new ScoreError('INVALID_SOUND_ID','Invalid custom sound ID');
+}
 function scoreboardCommands(value){
     const name=sanitizeScoreboardName(value);
     return {
@@ -551,7 +560,7 @@ function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVeloc
     const sbName=scoreboard.name;
     const sbTargets=v=>'@a[scores={'+sbName+'='+v+'}]';
     const chainCmds=[];
-    const custom=harpOnly&&customSoundKey?sanitizeCustomSound(customSoundKey):'';
+    const custom=harpOnly?validateCustomSound(customSoundKey):'';
     for(const sg of commandGroups(groups,harpOnly,enableVelocity)){
         const isCustomSound=custom&&!PERCUSSION_INSTRUMENTS.includes(sg.instrument);
         const sound=isCustomSound?custom:'note.'+getSoundFileName(sg.instrument,false);
@@ -1514,7 +1523,7 @@ function buildRedstoneLayout(notes,options){
 
 var CBNoteCore=Object.freeze({
     parseScore,validateScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
-    prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,
+    prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,validateCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
     indexNotesByTick,indexCommandsByTick,buildCommandLayout,buildRedstoneLayout,
     previewNoteParams,buildWAVFile

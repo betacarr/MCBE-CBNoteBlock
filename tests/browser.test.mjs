@@ -358,6 +358,22 @@ for (const file of ['dev.html','index.html']) {
         assert.equal(await page.evaluate(() => isPlaying),false);
     });
 
+    if (!baseline) check('网页自定义音效保留原输入过滤，直接调用两个核心入口保留命名空间',async page=>{
+        await upload(page,pulses(1));
+        await page.check('[name=soundMode][value=custom]');
+        const id='my_pack:instrument.note';
+        await page.fill('#customSoundInput',id);
+        await page.locator('#customSoundInput').blur();
+        assert.equal(await page.inputValue('#customSoundInput'),'mypackinstrument.note');
+        const actual=await page.evaluate(id=>{
+            const groups=groupNotesByInstrumentAndPitch(currentNotes);
+            const legacy=generateCommands(groups,0,true,id,false);
+            const modern=CBNoteCore.compileScore(currentNotes,{soundMode:'custom',customSoundKey:id});
+            return [lastChainCmds[0].sound,legacy.chainCmds[0].sound,modern.chainCmds[0].sound];
+        },id);
+        assert.deepEqual(actual,['mypackinstrument.note',id,id]);
+    });
+
     if (!baseline) check('预览与两平台导出使用同一组参数，跨平台不覆盖页面', async page => {
         await upload(page,nbs,'pulse.nbs');
         await page.selectOption('#octaveShift','-2');

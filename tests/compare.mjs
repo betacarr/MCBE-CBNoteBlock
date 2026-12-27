@@ -45,6 +45,22 @@ try {
     }
     console.log('三种格式的音符与元数据一致（不含 MIDI 默认标题）',imports.length,'组');
 
+    // 绕开网页输入框，直接对照上游原五参数入口的 ID 和完整指令。
+    const ids=['harp','note.pling','my_note','my_pack:instrument.note','my-pack:note_2',
+        ' Note_3.a ','x'.repeat(64),'','   '];
+    const one=[{instrument:0,tick:0,key:54,velocity:100}];
+    const oldCommands=await page.evaluate(({ids,one})=>{
+        const groups=groupNotesByInstrumentAndPitch(one);
+        return ids.map(id=>generateCommands(groups,0,true,id,false).chainCmds);
+    },{ids,one});
+    for(const [i,id] of ids.entries()){
+        const legacy=core.generateCommands(core.groupNotesByInstrumentAndPitch(one),0,true,id,false);
+        const modern=core.compileScore(one,{soundMode:'custom',customSoundKey:id});
+        assert.deepEqual(legacy.chainCmds,oldCommands[i],id);
+        assert.deepEqual(modern.chainCmds,oldCommands[i],id);
+    }
+    console.log('五参数音效入口及 compileScore 与上游一致',ids.length,'组');
+
     const expected = await page.evaluate(({notes,cases}) => {
         currentNotes=notes;
         return cases.map(options => {

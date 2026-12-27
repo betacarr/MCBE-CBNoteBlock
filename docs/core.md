@@ -51,10 +51,17 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 | `platform` | `bedrock` | `bedrock` 或 `java`。 |
 | `octaveShift` | `0` | 整数八度，原版页面允许 −4 到 +4。 |
 | `soundMode` | `multi` | `multi`、`harp`、`custom`。后两者保留打击乐器。基岩版自定义音色跨平台编译成 Java 指令时沿用竖琴映射。 |
-| `customSoundKey` | 空 | 仅基岩版自定义音色使用，保留字母、数字与点，最多 64 个字符。 |
+| `customSoundKey` | 空 | 基岩版自定义音效 ID，调用 `validateCustomSound` 校验，空值回落到 `note.harp`。 |
 | `enableVelocity` | `false` | 控制指令的 8 档力度分组。试听、WAV、NBS 仍使用音符自身的力度。 |
 | `scoreboardName` | `t` | `sanitizeScoreboardName` 保留字母、数字、下划线、点、加减号，最长 16，空值回落到 `t`。 |
 | `loop` | 无 | 使用解析结果中的 `score.loop`。 |
+
+### 自定义音效的兼容范围
+
+- 原版页面输入框和分享参数继续显式调用 `sanitizeCustomSound(value)`，保留英文字母、数字与点，截取前 64 个字符。希望使用同样输入规则的界面可在读取控件时调用它。
+- 五参数 `generateCommands` 在 `harpOnly === true` 时，以及基岩版 `compileScore`、`compilePrepared` 在 `soundMode === 'custom'` 时，统一通过 `validateCustomSound(value)` 校验完整标识符。去掉首尾 ASCII 空格后最长 64 个字符，允许英文字母、数字、点、下划线和连字符，可用一个冒号分隔非空命名空间和名称。保留大小写。`null`、`undefined`、空串或全空格使用竖琴。打击乐器保持原映射。
+- 除上述空值以外的非字符串、超长 ID、控制字符、内部空白、多个冒号或其他不支持的字符会触发 `error.code === 'INVALID_SOUND_ID'`。调用方可在提交前单独调用 `validateCustomSound`，它返回去掉首尾空格的 ID 或空串。不要先过滤完整 ID，否则会改变它指向的音效。
+- 例如 `generateCommands(groups, 0, true, 'my_pack:instrument.note', false)` 和 `compileScore(notes, {soundMode: 'custom', customSoundKey: 'my_pack:instrument.note'})` 都在基岩版指令中保留 `my_pack:instrument.note`。Java 仍按竖琴映射。校验限定命令中的单个参数，不检查资源包内是否存在该音效。
 
 ### 布局和音频
 
@@ -69,7 +76,7 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 
 | 旧入口 | 现在的调用与迁移 |
 | --- | --- |
-| `generateCommands(groups, octaveShift, harpOnly, customSoundKey, enableVelocity)` | 保留五个参数，末尾增传 `{scoreboardName, loop}`。省略时使用 `t` 和无循环。 |
+| `generateCommands(groups, octaveShift, harpOnly, customSoundKey, enableVelocity)` | 保留五个参数，自定义 ID 按上文校验。末尾可增传 `{scoreboardName, loop}`。省略时使用 `t` 和无循环。 |
 | `generateJavaCommands(groups, octaveShift, harpOnly, enableVelocity)` | 保留四个参数，末尾同样增传 `{scoreboardName, loop}`。两种生成器都在 `cycleCmd, chainCmds` 之外返回 `name, resetCmd`。 |
 | `renderResults(notes, songLength, songName, octaveShift, harpOnly, timePerTick, customSoundKey)` | 原签名作为页面兼容入口。导入新曲时重置播放和进度。新代码通过 `loadScore` 统一导入，再调用 `renderScore(notes, songLength, songName, timePerTick, options, compiled?)`，传入预编译结果只渲染一次。 |
 | `updateRenderAndRestoreState()` | 原签名。只处理影响编译的参数。语言切换改走 `refreshLanguageUI()`。 |
