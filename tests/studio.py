@@ -37,6 +37,7 @@ def offline_page(browser, filename, errors, api=None, **options):
                 '/app/src/media-export.js',
                 '/app/src/library-client.js',
                 '/app/src/submission.js',
+                '/app/src/share.js',
         }:
             route.fulfill(path=ROOT / url.path.removeprefix('/app/'), content_type='text/javascript')
         elif api and url.hostname == 'api.c.zero0.asia':

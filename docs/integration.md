@@ -29,7 +29,7 @@
 |---|---|
 | B · Core | `core.js` 负责格式解析与验证、时间和音色映射、编译及分段、布局、CBND / NBS / WAV、已确认曲谱与跨平台缓存。输入与输出见[核心接口](core.md)。 |
 | A · UI | `dev.html` 与 `classic/dev.html` 提供控件适配、索引绑定、可视化、焦点和交互恢复。`src/score-view.js` 提供读取会话的兼容属性、翻译、统一下载和视图更新。`src/assets.js` 与 `src/playback.js` 共享资源和试听。 |
-| C · 曲库 | `src/library-client.js` 处理网络、会话缓存、请求合并、取消、预检、授权字段和投稿协议。`src/submission.js` 绑定界面草稿和已确认文件，区分预检与已发送请求。展示与消息翻译由页面适配。 |
+| C · 曲库 | `src/library-client.js` 处理网络、会话缓存、请求合并、取消、预检、授权字段和投稿协议。`src/share.js` 统一处理分享链接、参数校验和歌曲卡片。`src/submission.js` 绑定界面草稿和已确认文件，区分预检与已发送请求。展示与消息翻译由页面适配。 |
 | A 与 B 联测 | `src/structure-export.js` 和 `src/media-export.js` 将核心结果写入存档、结构、媒体和文本。布局、分组、编码算法变更在核心集中完成。 |
 
 ### 曲谱从读取到提交

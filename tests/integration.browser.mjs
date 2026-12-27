@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
-import {midi,pulses} from './fixtures.mjs';
+import {midi,pulses,cbnd} from './fixtures.mjs';
 
 let browser;
 before(async()=>{browser=await chromium.launch(process.env.CHROME_PATH?
@@ -19,7 +19,7 @@ const hash=b=>createHash('sha256').update(b).digest('hex');
 const input=(page,buffer,name='Impulse.mid')=>page.setInputFiles('#fileInput',{name,mimeType:'audio/midi',buffer});
 const mode=(page,value)=>page.locator('[name=soundMode][value="'+value+'"]').evaluate(el=>el.click());
 const draft=page=>page.evaluate(()=>Object.values(apiReadUploadDraft()));
-async function start(t,file){
+async function start(t,file,extra=''){
     let path=resolve(file);
     if(file.endsWith('index.html')){
         const isolated=mkdtempSync(resolve(tmpdir(),'cbnote-single-'));
@@ -40,6 +40,8 @@ async function start(t,file){
         function reply(payload){return route.fulfill({headers,json:{ok:true,...payload}});}
         switch(url.pathname){
             case '/api/health':return reply({count:0});
+            case '/api/song/72':return reply({data:{id:72,name:'Shared',sec:73,group:23,loop:true,downloads:4}});
+            case '/api/download/72':return route.fulfill({headers,body:cbnd,contentType:'application/octet-stream'});
             case '/api/random':return reply({data:[]});
             case '/api/upload/quota':return reply({data:{}});
             case '/api/upload/check':
@@ -51,7 +53,7 @@ async function start(t,file){
             default:return route.abort();
         }
     });
-    await page.goto(pathToFileURL(path).href+'?lang=zh-CN&notice=false');
+    await page.goto(pathToFileURL(path).href+'?lang=zh-CN&notice=false'+extra);
     await page.waitForFunction(()=>apiOnline===true&&!document.body.classList.contains('loading'));
     return {page,checks,posts};
 }
@@ -214,5 +216,53 @@ for(const file of ['dev.html','index.html','classic/dev.html','classic/index.htm
         assert.deepEqual(state.after,state.before);
         assert.deepEqual([checks,posts],[[],[]]);
         assert.deepEqual(await draft(page),['Before','2','3','Before Credit']);
+    });
+}
+
+for(const file of ['dev.html','index.html','classic/dev.html','classic/index.html']){
+    test(file+' 分享参数在曲谱确认后生效，同名本地文件清除旧分享状态',async t=>{
+        const settings={plat:'java',sb:'probe',mode:'similar',vel:1,snap:0,oct:1,custom:''};
+        const pmt=Buffer.from(JSON.stringify(settings)).toString('base64url');
+        const {page,checks,posts}=await start(t,file,'&shareid=72&pmt='+pmt);
+        await page.waitForSelector('#shareModal:not(.hidden)');
+        const fields=await page.locator('#shareCard .pl-card-meta span').allTextContents();
+        assert.ok(fields[0].endsWith('1:13'),JSON.stringify(fields));
+        assert.deepEqual(fields.slice(1),['23 CB','20 t/s','↓4']);
+        assert.equal(await page.locator('#shareCard .pl-card-head .pl-badge').count(),1);
+        const snapshot=()=>page.evaluate(()=>({
+            params:currentShareParams(),id:currentSongId,imported:shareParamsImported,
+            snap:scores.current.snap,octave:cachedOctaveShift,playing:isPlaying
+        }));
+        const before=await snapshot();
+        assert.deepEqual(before,{params:settings,id:'72',imported:true,snap:false,octave:0,playing:false});
+        const link=new URL(await page.evaluate(()=>buildShareLink(currentSongId)));
+        assert.equal(link.searchParams.get('shareid'),'72');
+        assert.deepEqual(JSON.parse(Buffer.from(link.searchParams.get('pmt'),'base64url')),settings);
+        await page.click('#shareCloseBtn');
+        await page.evaluate(()=>{
+            Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});
+            window.sharedSongId=()=>'72';
+            window.decodeShareParams=()=>({plat:'bedrock',mode:'harp',oct:-2,sb:'changed',snap:1});
+            const generate=window.generateCommands;
+            window.generateCommands=(...args)=>{
+                window.generateCommands=generate;
+                window.duringCompile=currentShareParams();
+                throw Error('reject shared file');
+            };
+        });
+        await page.evaluate(()=>initSharedSong());
+        const during=await page.evaluate(()=>window.duringCompile);
+        const restored=await snapshot();
+        await page.click('#shareBtn');
+        await page.waitForSelector('#shareBtn.copied');
+        await input(page,pulses(7),'Shared.mid');
+        await page.waitForFunction(()=>currentFileOrigin==='local'&&currentNotes.length===7);
+        const moved=await page.evaluate(()=>[currentSongId,shareParamsImported,
+            document.querySelector('#shareBtn').classList.contains('copied'),document.querySelector('#shareCard').textContent]);
+        t.diagnostic(JSON.stringify({during,restored,moved:moved.slice(0,3)}));
+        assert.deepEqual(during,settings);
+        assert.deepEqual(restored,before);
+        assert.deepEqual(moved,['',false,false,'']);
+        assert.deepEqual([checks,posts],[[],[]]);
     });
 }

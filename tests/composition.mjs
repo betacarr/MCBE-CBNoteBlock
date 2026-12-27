@@ -16,6 +16,7 @@ const owners = {
     'src/structure-export.js':['exportMcWorld','doExportRedstone'],
     'src/media-export.js':['doExportNBS','doExportText'],
     'src/library-client.js':['CBNoteLibrary'],
+    'src/share.js':['decodeShareParams','buildShareLink','normalizeShareParams','shareCardHtml'],
     'src/submission.js':['apiUploadCurrentSong','bindUploadDraft']
 };
 for(const file of ['dev.html','classic/dev.html']){
