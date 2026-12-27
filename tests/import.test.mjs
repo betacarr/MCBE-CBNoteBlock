@@ -21,9 +21,9 @@ async function downloadCBND(page) {
 }
 
 async function chooseInvalid(page,name,bytes) {
-    await page.evaluate(()=>document.querySelector('#stats .error')?.remove());
+    await page.evaluate(()=>document.querySelector('#stats .error, #importError .error')?.remove());
     await page.setInputFiles('#fileInput',file(name,bytes));
-    await page.waitForSelector('#stats .error');
+    await page.waitForSelector('#stats .error, #importError .error');
 }
 
 async function observe(page) {
@@ -171,7 +171,7 @@ for(const fileName of ['dev.html','index.html']){
             await loadSongFromPlaylist('/api/download/45','cbnd','Online');
             await finishRead(2,true);
         },[...cbnd]);
-        assert.deepEqual(await page.evaluate(()=>[originalFileName,currentSongId,!!el('stats').querySelector('.error')]),['Online','45',false]);
+        assert.deepEqual(await page.evaluate(()=>[originalFileName,currentSongId,!!el('importError')?.querySelector('.error')]),['Online','45',false]);
         await page.evaluate(()=>{
             window.fetch=()=>new Promise(resolve=>{window.finishOnline=resolve;});
             window.late=loadSongFromPlaylist('/api/download/99','cbnd','Too late');
@@ -322,7 +322,7 @@ for(const fileName of ['dev.html','index.html']){
             finishOnline(new Response(Uint8Array.from(data)));
             const accepted=await late;
             return [accepted,checkRefs(),JSON.stringify(snapshot())===JSON.stringify(firstState),
-                el('fileInput').files[0]?.name,!!el('stats').querySelector('.error')];
+                el('fileInput').files[0]?.name,!!el('importError')?.querySelector('.error')];
         },[...cbnd]),[false,true,true,'A.mid',true]);
     });
 }

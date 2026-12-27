@@ -69,7 +69,7 @@ for (const file of ['dev.html','index.html']) {
             let requests=0;
             window.fetch=()=>{ requests++;throw Error('意外的联网操作'); };
             el('playlistModal').classList.remove('hidden');
-            apiCachePage(1,apiPageSize,{items:[],totalPages:1,total:0},'');
+            apiDisplayedPage={params:{page:1,query:''},data:{items:[],totalPages:1,total:0}};
             el('playlistJump').value='8';
             el('apiUploadName').value='Draft';
             el('apiUploadName').dispatchEvent(new Event('input'));

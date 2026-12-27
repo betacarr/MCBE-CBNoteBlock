@@ -720,6 +720,15 @@ function foldKeyIntoRange(key,lo,hi){
     while(k>hi&&guard-->0)k-=12;
     return k;
 }
+const MAX_CBND_TICK=0xFFFE-1;
+function cbndTickToken(tick){
+    if(!Number.isSafeInteger(tick)||tick<0||tick>MAX_CBND_TICK){
+        const error=new ScoreError('CBND_TICK_RANGE','CBND tick out of range: '+tick);
+        error.tick=tick;
+        throw error;
+    }
+    return tick+1;
+}
 function exportToCBND(chainCmds,tempo,loop=null){
     const writer=new BitWriter();
     writer.writeBits(Math.min(255,Math.max(0,tempo)),8);
@@ -732,8 +741,7 @@ function exportToCBND(chainCmds,tempo,loop=null){
         const keyNow=Math.min(127,Math.max(0,foldKeyIntoRange(cmd.key,0,127)));
         const ticks=[];
         for(const tick of cmd.ticks){
-            const tVal=tick+1;
-            if(!(tVal>=1&&tVal<=65534))continue;
+            const tVal=cbndTickToken(tick);
             const tk=instrId+'_'+keyNow+'_'+tick;
             if(seenTick.has(tk))continue;
             seenTick.add(tk);
@@ -741,6 +749,7 @@ function exportToCBND(chainCmds,tempo,loop=null){
         }
         if(ticks.length)groups.push({instrId,key:keyNow,ticks});
     }
+    if(!groups.length)throw new ScoreError('SCORE_EMPTY','No CBND notes');
     for(let i=0;i<groups.length;i++){
         const g=groups[i];
         writer.writeBits(g.instrId,4);
@@ -751,14 +760,15 @@ function exportToCBND(chainCmds,tempo,loop=null){
     writer.writeBits(0xFFFF,16);
     // N.3.1 循环标记
     if(loop&&loop.enabled){
-        const startTick=loop.startTick|0;
+        const startTick=loop.startTick;
+        cbndTickToken(startTick);
         let songLen=loop.songLength|0;
         if(!(songLen>0)){
             let maxTick=-1;
             for(const c of chainCmds)for(const t of c.ticks)if(t>maxTick)maxTick=t;
             songLen=maxTick+1;
         }
-        if(startTick>=0&&startTick<songLen&&(startTick+1)<=0xFFFE){
+        if(startTick<songLen){
             writer.writeBits(startTick+1,16);
             writer.writeBits(Math.min(255,Math.max(0,loop.totalLoops|0)),8);
         }
@@ -1521,7 +1531,55 @@ function buildRedstoneLayout(notes,options){
     };
 }
 
+// A load token represents the user's most recent selection. File identity is only replaced
+// after validation, compilation and a synchronous view transaction have all succeeded.
+function createScoreSession(){
+    let active=null,confirmed=null,staged=null;
+    function begin(){
+        const previous=active;
+        active=typeof AbortController==='undefined'?{}:new AbortController();
+        previous?.abort?.();
+        return active;
+    }
+    function prepare({load,buffer,type,file,snap=true,options={},realign=false}){
+        if(!load||active!==load)return null;
+        if(realign&&(!confirmed||confirmed.buffer!==buffer||confirmed.type!==type)){
+            throw new ScoreError('STALE_SCORE','The active score has changed');
+        }
+        const score=validateScore(parseScore(buffer,type,{enableSnap:snap,soundMode:options.soundMode}));
+        const settings={...options,loop:score.loop};
+        const compiled=compileScore(score.notes,settings);
+        const identity=realign?confirmed.file:Object.freeze({...file});
+        return Object.freeze({load,buffer,type,file:identity,score,snap,options:settings,compiled});
+    }
+    function commit(candidate,render,rollback){
+        if(!candidate||candidate.load!==active)return false;
+        if(staged)throw new Error('Nested score commit');
+        staged=candidate;
+        try{
+            const view=render(candidate,confirmed);
+            if(view&&typeof view.then==='function')throw new TypeError('Score views must commit synchronously');
+            if(active!==candidate.load)throw new ScoreError('STALE_SCORE','The active score has changed');
+            confirmed=candidate;
+            return true;
+        }catch(error){
+            staged=null;
+            rollback?.(confirmed,error);
+            throw error;
+        }finally{
+            staged=null;
+        }
+    }
+    return Object.freeze({
+        begin,prepare,commit,
+        get active(){return active;},
+        get current(){return confirmed;},
+        get view(){return staged||confirmed;}
+    });
+}
+
 var CBNoteCore=Object.freeze({
+    createScoreSession,MAX_CBND_TICK,
     parseScore,validateScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,validateCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,

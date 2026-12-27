@@ -252,7 +252,7 @@ for(const fileName of ['dev.html','index.html']){
                 requests.length=0;
                 window.checkResponse=respond;
                 await apiUploadCurrentSong();
-                rows.push([requests.map(r=>r.method),statusText()===t('9494'),busy(),fields()]);
+                rows.push([requests.map(r=>r.method),statusText()==='The submission check was cancelled. No file was sent. Please try again.',busy(),fields()]);
             }
             return rows;
         });
@@ -268,7 +268,7 @@ for(const fileName of ['dev.html','index.html']){
             control.abort();
             respond(okCheck());
             await pending;
-            return [requests.filter(r=>r.method==='POST').length,statusText()===t('9494'),busy()];
+            return [requests.filter(r=>r.method==='POST').length,statusText()==='The submission check was cancelled. No file was sent. Please try again.',busy()];
         }),[0,true,false]);
     });
 

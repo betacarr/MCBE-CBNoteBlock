@@ -13,7 +13,7 @@ function frozen(value) {
 
 test('CBND 只读冻结的指令、tick 列表和循环，重复编码与 cdf6e77 字节一致', () => {
     const commands = frozen([
-        {instrumentName:'harp',key:-12,ticks:[0,2,2,65533,65534,-1]},
+        {instrumentName:'harp',key:-12,ticks:[0,2,2,65533]},
         {instrumentName:'harp',key:0,ticks:[2,3]},
         {instrumentName:'pling',key:128,ticks:[3,20]},
         {isLoop:true,key:-1,ticks:[]}
