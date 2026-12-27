@@ -21,7 +21,7 @@ export async function startBrowser(useBaseline = baseline) {
         { executablePath:process.env.CHROME_PATH } : { channel:'chrome' });
     console.log(useBaseline ? 'cdf6e77' : '工作区', 'Chrome', browser.version());
     return {
-        async page(name) {
+        async page(name,query = '?notice=false&lang=en') {
             const page = await browser.newPage({ offline:true, locale:'en-US' });
             page.setDefaultTimeout(8000);
             const errors = [];
@@ -32,7 +32,7 @@ export async function startBrowser(useBaseline = baseline) {
                     async writeText(text) { window.copiedText = text; }
                 }});
             });
-            await page.goto(pathToFileURL(resolve(root,name)).href + '?notice=false&lang=en');
+            await page.goto(pathToFileURL(resolve(root,name)).href + query);
             await page.waitForFunction(() => !document.body.classList.contains('loading'));
             page.errors = errors;
             return page;

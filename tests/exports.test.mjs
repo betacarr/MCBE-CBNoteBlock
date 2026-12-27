@@ -158,6 +158,21 @@ test('离线双页导出文件内容与跨平台指令', async t => {
     const isolated = mkdtempSync(resolve('.test-output','single-file-'));
     try {
         copyFileSync('index.html',resolve(isolated,'index.html'));
+        await t.test('不带参数打开独立发布页，关闭公告后离线载入并播放内置采样',async()=>{
+            const page=await session.page(resolve(isolated,'index.html'),'');
+            try {
+                assert.equal(new URL(page.url()).search,'');
+                assert.equal(await page.locator('script[src]').count(),0);
+                await page.click('#modalCloseBtn');
+                await upload(page,pulses(80));
+                await page.click('#playBtn');
+                await page.waitForFunction(()=>isPlaying&&previewCurrentTick>0&&
+                    previewContext.state==='running'&&activeSources.some(s=>s.buffer?.length>0));
+                await page.click('#stopBtn');
+                assert.equal(await page.evaluate(()=>isPlaying),false);
+                assert.deepEqual(page.errors,[]);
+            } finally { await page.close(); }
+        });
         const dev=await collect(session,'dev.html');
         const compare = (actual,source) => {
             assert.equal(actual.size,dev.size);
