@@ -7057,12 +7057,17 @@ async function apiFetch(path,opts,timeoutMs,readResponse){
     if(hasAbort){
         const ctrl=new AbortController();
         init.signal=ctrl.signal;
-        const timer=setTimeout(function(){try{ctrl.abort();}catch(_){}} ,ms);
+        let timedOut=false;
+        const timer=setTimeout(function(){
+            if(ctrl.signal.aborted)return;
+            timedOut=true;
+            try{ctrl.abort();}catch(_){}
+        },ms);
         try{
             return await send();
         }catch(error){
-            // 某些浏览器在中断正文流时只抛出 TypeError。
-            if(readResponse&&ctrl.signal.aborted)throw new DOMException('','TimeoutError');
+            // 中断正文流有时只抛出 TypeError，只有定时器触发的中断才是超时。
+            if(readResponse&&ctrl.signal.aborted)throw new DOMException('',timedOut?'TimeoutError':'AbortError');
             throw error;
         }finally{
             clearTimeout(timer);
@@ -7850,11 +7855,11 @@ function apiSha256HexFallback(bytes){
     }
     return H.map(x=>x.toString(16).padStart(8,'0')).join('');
 }
-function apiDuplicateMessage(data){
-    // 同一预检结论既可能是 exists，也可能是 HTTP 409 或业务错误中的明确重复码。
+function apiPrecheckStopMessage(data){
+    // 预检可通过业务码（包括非 2xx 响应）或 exists 明确要求停止投稿。
     const error=data?.error;
     const code=[error?.code,error?.message,error,data?.code,data?.message,data].find(
-        value=>value==='DUPLICATE_IN_REVIEW'||value==='DUPLICATE_IN_LIBRARY'||value==='DUPLICATE');
+        value=>value==='CLIENT_ABORTED'||value==='DUPLICATE_IN_REVIEW'||value==='DUPLICATE_IN_LIBRARY'||value==='DUPLICATE');
     if(code)return API_ERR_TEXT[code];
     if(!data?.exists)return '';
     return data.where==='review'?t('0288'):t('0fd0');
@@ -7894,14 +7899,16 @@ async function apiUploadCurrentSong(){
             if(!current())return;
             const qr=await apiFetch('/api/upload/check?sha256='+digest,null,API_REQ_TIMEOUT_MS,apiReadUploadResponse);
             check=qr.body;
-        }catch(_e){
+        }catch(error){
+            // 主动中止和服务端取消都要停止。预检超时或网络不可用时仍允许直接投稿。
+            if(error?.name==='AbortError')check='CLIENT_ABORTED';
             digest=null;
         }
         if(!current())return;
-        const duplicate=apiDuplicateMessage(check);
-        if(duplicate){
-            setStatus('<span style="color:var(--text-warning,#e0a80d);">'+escapeHtml(duplicate)+'</span>');
-            uploadToast=showToast(duplicate,'warn');
+        const warning=apiPrecheckStopMessage(check);
+        if(warning){
+            setStatus('<span style="color:var(--text-warning,#e0a80d);">'+escapeHtml(warning)+'</span>');
+            uploadToast=showToast(warning,'warn');
             return;
         }
         setStatus('<span style="color:var(--text-muted);">'+t("24c3",{kb:Math.round(binary.length/1024)})+'</span>');

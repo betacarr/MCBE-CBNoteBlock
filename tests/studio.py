@@ -1356,10 +1356,14 @@ def check_upload_precheck(browser, filename):
         (409, dict(ok=False, error=dict(code='DUPLICATE_IN_LIBRARY')), '0fd0'),
         (409, dict(ok=False, error=dict(message='DUPLICATE_IN_LIBRARY')), '0fd0'),
         (200, dict(ok=False, error=dict(code='DUPLICATE')), 'af82'),
+        (409, dict(ok=False, code='DUPLICATE_IN_REVIEW'), '0288'),
         (200, dict(ok=False, code='DUPLICATE_IN_LIBRARY'), '0fd0'),
         (409, dict(ok=False, error='DUPLICATE_IN_REVIEW'), '0288'),
         (409, 'DUPLICATE_IN_LIBRARY', '0fd0'),
         (200, dict(ok=True, exists=True, where='library'), '0fd0'),
+        (200, dict(ok=True, exists=True, where='review'), '0288'),
+        (200, dict(ok=False, code='CLIENT_ABORTED'), '9494'),
+        (400, dict(ok=False, error='CLIENT_ABORTED'), '9494'),
     ):
         session.check_reply = status, payload
         session.submit()
@@ -1389,6 +1393,84 @@ def check_upload_precheck(browser, filename):
     assert len(session.posts) == 3 and '9876' in page.text_content('#apiUploadStatus')
     session.close()
     print(filename, 'duplicate codes, disconnect, timeout and retry passed (mocked)')
+
+
+def assert_upload_cancelled(session, draft):
+    page = session.page
+    status = page.text_content('#apiUploadStatus')
+    assert not session.posts, (len(session.posts), upload_fields(page), status)
+    assert upload_fields(page) == draft
+    assert page.is_enabled('#apiUploadBtn') and page.get_attribute('#apiUploadBtn', 'aria-busy') is None
+    assert status == page.evaluate("t('9494')") and '9876' not in status
+    assert page.locator('.toast.t-warn .toast-body').all_text_contents() == [status]
+    assert not page.locator('.toast.t-ok').count()
+
+
+def check_upload_cancellation(browser, filename):
+    """A cancelled precheck leaves the complete draft available for a manual retry."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    draft = fill_draft(page, 'A')
+    sample = bytes(page.evaluate('Array.from(apiBuildCBNDBytes())'))
+    session.check_reply = 400, dict(ok=False, error=dict(code='CLIENT_ABORTED'))
+    session.submit()
+    assert len(session.checks) == 1
+    assert_upload_cancelled(session, draft)
+    session.check_reply = 200, dict(ok=True, exists=False)
+    session.submit()
+    assert session.checks == [dict(sha256=[hashlib.sha256(sample).hexdigest()])] * 2
+    assert session.posts == [(dict(name=['Title-A.cbnd'], sourceType=['2'], licenseType=['3'],
+                                   source=['credit-A']), sample)]
+    assert upload_fields(page) == ['Title-A', '', '', ''] and '9876' in page.text_content('#apiUploadStatus')
+    assert page.is_enabled('#apiUploadBtn') and page.get_attribute('#apiUploadBtn', 'aria-busy') is None
+    assert not page.locator('.toast.t-warn').count()
+    session.close()
+    print(filename, 'CLIENT_ABORTED: 0 POSTs, manual retry: 1 POST, draft and button passed (mocked)')
+
+
+def check_upload_abort(browser, filename):
+    """Abort a real fetch before its deadline, then test inconclusive failures separately."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    page.keyboard.press('Escape')
+    page.click('#prefs')
+    page.select_option('#langSelect', 'en')
+    page.keyboard.press('Escape')
+    page.click('#publish')
+    draft = fill_draft(page, 'A')
+    # Capture just the next controller. A Playwright route.abort() alone yields a network TypeError.
+    page.evaluate("""() => {
+        const Controller=window.AbortController;
+        window.AbortController=class extends Controller {
+            constructor(){
+                super();
+                window.AbortController=Controller;
+                window.cancelCheck=()=>this.abort();
+            }
+        };
+    }""")
+    task, route = session.submit('check')
+    page.evaluate('cancelCheck()')
+    session.wait(task)
+    route.abort('aborted')
+    assert_upload_cancelled(session, draft)
+
+    page.clock.install()
+    for count, failure in enumerate(('timedout', 'internetdisconnected'), 1):
+        fill_draft(page, 'A')
+        task, route = session.submit('check')
+        if failure == 'timedout':
+            page.clock.fast_forward(9000)
+            session.wait(task)
+            route.abort(failure)
+        else:
+            route.abort(failure)
+            session.wait(task)
+        assert len(session.posts) == count and '9876' in page.text_content('#apiUploadStatus')
+        assert page.is_enabled('#apiUploadBtn')
+    assert len(session.checks) == 3
+    session.close()
+    print(filename, 'local abort: 0 POSTs, timeout and disconnect fallback passed (mocked)')
 
 
 def check_upload_body(browser, filename):
@@ -1963,6 +2045,8 @@ if __name__ == '__main__':
                 check_upload_drafts(browser, file)
                 check_upload_races(browser, file)
                 check_upload_edits(browser, file)
+                check_upload_cancellation(browser, file)
+                check_upload_abort(browser, file)
                 check_upload_precheck(browser, file)
                 check_upload_body(browser, file)
                 check_model_snapshot(browser, file, fallback=False)
