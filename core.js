@@ -860,9 +860,566 @@ function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,h
     return{dropped:dropped,bytes:new Uint8Array(bytes)};
 }
 
+// V 红石布局。几何计算仅依赖原始音符与显式配置。
+const RS_INS_JAVA_NAMES=Object.values(JAVA_SOUND_MAP);
+const RS_KEY_MIN=42,RS_KEY_MAX=66;
+const RS_MAX_DELAY=4;
+const RS_ROW_STRIDE=3;
+const RS_BASE_Y=0,RS_POWER_Y=1,RS_CIRCUIT_Y=2;
+const RS_MAX_CHAIN=11;
+const RS_ROW_SPAN_MIN=16,RS_ROW_SPAN_MAX=256,RS_ROW_SPAN_STEP=16;
+const RS_SIGN_ROTATION=4;
+const RS_CHAIN_MAX_MID=15;
+const RS_CHAIN_MAX_TAIL=15-1-RS_ROW_STRIDE;
+const RS_DEFAULT_SUPPORT_BLOCK='minecraft:stone';
+function rsNormalizeBlockId(raw){
+    var s=String(raw==null?'':raw).trim().toLowerCase();
+    if(!s)return RS_DEFAULT_SUPPORT_BLOCK;
+    var br=s.indexOf('[');
+    if(br!==-1)s=s.slice(0,br);
+    s=s.replace(/[^a-z0-9_:./-]/g,'');
+    if(!s)return RS_DEFAULT_SUPPORT_BLOCK;
+    if(s.indexOf(':')===-1)s='minecraft:'+s;
+    var parts=s.split(':');
+    if(parts.length!==2||!parts[0]||!parts[1])return RS_DEFAULT_SUPPORT_BLOCK;
+    return s;
+}
+function rsNormalizeRowSpan(v){
+    var n=parseInt(v,10);
+    if(!isFinite(n)||n<=0)n=RS_ROW_SPAN_MIN;
+    n=Math.round(n/RS_ROW_SPAN_STEP)*RS_ROW_SPAN_STEP;
+    if(n<RS_ROW_SPAN_MIN)n=RS_ROW_SPAN_MIN;
+    if(n>RS_ROW_SPAN_MAX)n=RS_ROW_SPAN_MAX;
+    return n;
+}
+const RS_NBS_NOTES_PER_ROW_MIN=2,RS_NBS_NOTES_PER_ROW_MAX=64,RS_NBS_NOTES_PER_ROW_DEFAULT=20;
+function rsNormalizeNotesPerRow(v){
+    var n=parseInt(v,10);
+    if(!isFinite(n)||n<=0)n=RS_NBS_NOTES_PER_ROW_DEFAULT;
+    n=Math.round(n/2)*2;
+    if(n<RS_NBS_NOTES_PER_ROW_MIN)n=RS_NBS_NOTES_PER_ROW_MIN;
+    if(n>RS_NBS_NOTES_PER_ROW_MAX)n=RS_NBS_NOTES_PER_ROW_MAX;
+    return n;
+}
+const RS_STYLE_DEFAULT='default',RS_STYLE_NBS='nbs';
+function rsNormalizeStyle(v){
+    return String(v)==='nbs'?RS_STYLE_NBS:RS_STYLE_DEFAULT;
+}
+const RS_NBS_LAYER_H=3;
+const RS_NBS_BASE_H=4;
+const RS_NBS_REPEATER_DIR=['south','west','north','east'];
+// 两种样式按相同规则移调、选择乐器并合并红石 tick。
+function groupRedstoneNotes(notes,opt){
+    const shift=(opt.octaveShift||0)*12;
+    const rsPerTick=opt.msPerTick/100;
+    const byTick=new Map();
+    let noteCount=0;
+    for(const n of notes){
+        const key=foldKeyIntoRange(n.key+shift,RS_KEY_MIN,RS_KEY_MAX);
+        if(key<RS_KEY_MIN||key>RS_KEY_MAX)continue;
+        const ins=effectiveInstrument(n.instrument,opt.soundMode==='harp');
+        const tick=Math.max(0,Math.round((n.tick|0)*rsPerTick));
+        if(!byTick.has(tick))byTick.set(tick,[]);
+        byTick.get(tick).push({ins:Math.max(0,Math.min(15,ins|0)),note:key-RS_KEY_MIN});
+        noteCount++;
+    }
+    return {byTick,targets:[...byTick.keys()].sort((a,b)=>a-b),noteCount};
+}
+function buildNbsClassicLayout(notes,opt){
+    const supportBlock=rsNormalizeBlockId(opt.supportBlock);
+    const notesPerRow=rsNormalizeNotesPerRow(opt.notesPerRow);
+    const {byTick,targets,noteCount:inputCount}=groupRedstoneNotes(notes,opt);
+    if(!inputCount)return null;
+    const lastTick=targets[targets.length-1];
+    // V.1.3 时间轴（照搬源码 rep 计数）
+    const cols=[];
+    let rep=0;
+    for(let t=0;t<=lastTick;t++){
+        const group=byTick.get(t)||null;
+        rep+=1;
+        if((group&&group.length)||rep===4){cols.push({list:group||[],rep});rep=0;}
+    }
+    if(cols.length===0)return null;
+    // V.1.4 分层
+    const SLOTS_PER_LAYER=4;
+    let maxSim=1;
+    for(const c of cols)maxSim=Math.max(maxSim,c.list.length);
+    const GRAVITY_INS=new Set(['snare']);
+    const isGravityNote=(n)=>n&&GRAVITY_INS.has(RS_INS_JAVA_NAMES[n.ins|0]);
+    let layers=Math.max(1,Math.ceil(maxSim/SLOTS_PER_LAYER));
+    {
+        let needLayers=1;
+        for(const c of cols){
+            const gs=(c.list||[]).filter(isGravityNote).length;
+            if(gs>0)needLayers=Math.max(needLayers,Math.ceil(gs/2));
+        }
+        if(needLayers>layers)layers=needLayers;
+    }
+    const perCol=[];
+    let carry=[];
+    for(let i=0;i<cols.length;i++){
+        let list=carry.concat(cols[i].list);
+        carry=[];
+        const cap=layers*SLOTS_PER_LAYER;
+        if(list.length>cap){list=list.slice(0,cap);carry=[];}
+        perCol.push({list,rep:cols[i].rep});
+    }
+    // V.1.5 沙音挪进安全槽位
+    {
+        const slots=[];
+        for(let ci=0;ci<perCol.length;ci++){
+            const list=perCol[ci].list;
+            for(let L=0;L<layers;L++)for(let k=0;k<SLOTS_PER_LAYER;k++){
+                slots.push({ci,L,k,note:list[L*SLOTS_PER_LAYER+k]||null});
+            }
+        }
+        const isSand=(n)=>n&&GRAVITY_INS.has(RS_INS_JAVA_NAMES[n.ins|0]);
+        const safe=(s)=>s.k<2;
+        const bad=slots.filter((s)=>isSand(s.note)&&!safe(s));
+        if(bad.length){
+            const free=slots.filter((s)=>safe(s)&&!isSand(s.note));
+            for(const bs of bad){
+                const tgt=free.find((f)=>!f.note)||free.find((f)=>f.L===bs.L)||free[0];
+                if(!tgt)break;
+                const tmp=tgt.note;tgt.note=bs.note;bs.note=tmp;
+                free.splice(free.indexOf(tgt),1);
+            }
+            for(const s of slots)perCol[s.ci].list[s.L*SLOTS_PER_LAYER+s.k]=s.note;
+        }
+    }
+    // V.1.6 尺寸（照搬 schematicLength/Width/Height）
+    const wid=notesPerRow*2+3;
+    const hei=RS_NBS_BASE_H+layers*RS_NBS_LAYER_H;
+    const len=Math.max(6,Math.ceil((perCol.length+2)/notesPerRow)*RS_NBS_LAYER_H+1);
+    // V.1.7 铺设
+    const blocks=[];
+    const put=(x,y,z,t,extra)=>blocks.push(Object.assign({x,y,z,t,row:0,part:'body'},extra||{}));
+    const nb=(a,b,c,t,extra)=>put(wid-1-b,c,a,t,extra);
+    const walk=(a,b,c)=>nb(a,b,c,'solid',{block:supportBlock});
+    const circ=(a,b,c)=>walk(a,b,c);
+    const glass=(opt.glass!==false);
+    for(let a=0;a<len;a++){
+        for(let b=0;b<wid-1;b++){
+            if(a>0&&b>0&&a<len-1&&b<wid-2&&glass)nb(a,b,hei-3,'glass');
+            else walk(a,b,hei-3);
+        }
+    }
+    walk(2,wid-2,hei-2); walk(3,wid-2,hei-2);
+    nb(2,wid-2,hei-1,'wool',{color:'red'});
+    nb(3,wid-2,hei-1,'wool',{color:'red'});
+    nb(2,wid-3,hei-1,'sign',{text:String(opt.signText||''),wallFacing:'east'});
+    nb(3,wid-3,hei-1,'button');
+    nb(3,wid-1,hei-1,'wire');
+    circ(3,wid-1,hei-2);
+    nb(2,wid-1,hei-2,'wire');
+    circ(2,wid-1,hei-3);
+    nb(1,wid-1,hei-3,'torch',{att:'south',lit:true});
+    let c1=1;
+    for(let a=layers-1;a>=0;a--){
+        let d=a*2;
+        for(let b=wid-2-c1;b>wid-8;b--){
+            circ(1,b,a*RS_NBS_LAYER_H+1);
+            if(d>0&&b<wid-2-c1){
+                nb(1,b,a*RS_NBS_LAYER_H+2,'repeater',
+                   {facing:'west',delay:Math.min(4,d)});
+                d-=4;
+            }else nb(1,b,a*RS_NBS_LAYER_H+2,'wire');
+        }
+        if(a>0)nb(1,wid-1-c1,a*RS_NBS_LAYER_H+1,'torch',{att:'east',lit:true});
+        circ(1,wid-1,a*RS_NBS_LAYER_H+3-c1);
+        nb(1,wid-1,a*RS_NBS_LAYER_H+4-c1,'wire');
+        nb(1,wid-2,a*RS_NBS_LAYER_H+3-c1,'torch',{att:'west',lit:false});
+        c1=c1?0:1;
+    }
+    for(let cc=1;cc<hei-2;cc++){
+        walk(0,wid-2,cc);
+        nb(0,wid-1,cc,'ladder',{facing:'west'});
+    }
+    // V.1.8 主循环（照搬源码 layout>=2 分支）
+    let xx=1, yy=wid-7, dir=-1;
+    let noteCount=0;
+    const stepTime=[];
+    for(let a=0;a<perCol.length;a++){
+        const col=perCol[a];
+        const list=col.list;
+        const y1=yy+dir;
+        const dirData=3*(dir===1?1:0)+(dir===-1?1:0);
+        const rf=RS_NBS_REPEATER_DIR[dirData&3];
+        for(let b=0;b<layers;b++){
+            const L0=b*RS_NBS_LAYER_H;
+            nb(xx,y1,L0+2,'repeater',{facing:rf,delay:Math.max(1,Math.min(4,col.rep||1))});
+            circ(xx,y1,L0+1);
+            circ(xx,y1+dir,L0+2);
+            if(b>0){circ(xx,y1,L0);circ(xx,y1+dir,L0);}
+            circ(xx,y1+dir*2,L0+1);
+            nb(xx,y1+dir,L0+1,'wire');
+            const pos=[
+                {a:xx-1,b:y1+dir*2,c:L0+1},
+                {a:xx+1,b:y1+dir*2,c:L0+1},
+                {a:xx-1,b:y1+dir,  c:L0+2},
+                {a:xx+1,b:y1+dir,  c:L0+2}
+            ];
+            for(let k=0;k<SLOTS_PER_LAYER;k++){
+                const n=list[b*SLOTS_PER_LAYER+k];
+                if(!n)continue;
+                const p=pos[k];
+                nb(p.a,p.b,p.c,'noteblock',{ins:n.ins,note:n.note,step:a});
+                nb(p.a,p.b,p.c-1,'instrument',{ins:n.ins,step:a});
+                noteCount++;
+            }
+        }
+        stepTime.push(a);
+        yy+=2*dir;
+        let turn=0;
+        if(dir===1)turn=(yy>=wid-4)?1:0;
+        if(dir===-1)turn=(yy<=2)?1:0;
+        if(a===perCol.length-1)turn=0;
+        if(turn){
+            for(let b=0;b<layers;b++){
+                nb(xx,yy,b*RS_NBS_LAYER_H+1,'wire');
+                if(b>0)circ(xx,yy,b*RS_NBS_LAYER_H+3);
+                nb(xx,yy+dir,b*RS_NBS_LAYER_H+2,'wire');
+                circ(xx,yy+dir,b*RS_NBS_LAYER_H+1);
+                for(let cc2=0;cc2<4;cc2++){
+                    nb(xx+cc2,yy+dir*2,b*RS_NBS_LAYER_H+2,'wire');
+                    circ(xx+cc2,yy+dir*2,b*RS_NBS_LAYER_H+1);
+                }
+            }
+            yy+=dir*2;
+            dir=-dir;
+            xx+=RS_NBS_LAYER_H;
+        }
+    }
+    // V.1.9 按钮附着面
+    {
+        const cell=new Map();
+        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
+        const solidAt=(x,y,z)=>{
+            const t=cell.get(x+','+y+','+z);
+            if(!t)return false;
+            return t.t==='solid'||t.t==='noteblock'||t.t==='instrument'||t.t==='glass'||t.t==='wool';
+        };
+        const WALLS=[
+            ['east',-1,0,0],['west',1,0,0],
+            ['south',0,0,-1],['north',0,0,1]
+        ];
+        for(const b of blocks){
+            if(b.t!=='button')continue;
+            if(b.face)continue;
+            let done=false;
+            for(const [f,dx,dy,dz] of WALLS){
+                if(solidAt(b.x+dx,b.y+dy,b.z+dz)){b.face='wall';b.facing=f;done=true;break;}
+            }
+            if(!done&&solidAt(b.x,b.y-1,b.z)){b.face='floor';b.facing='north';done=true;}
+            if(!done&&solidAt(b.x,b.y+1,b.z)){b.face='ceiling';b.facing='north';done=true;}
+        }
+    }
+    // V.1.10 给悬空的红石粉补支撑
+    {
+        const cell=new Map();
+        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
+        const add=[];
+        for(const b of blocks){
+            if(b.t!=='wire')continue;
+            const k=b.x+','+(b.y-1)+','+b.z;
+            if(cell.has(k)||b.y-1<0)continue;
+            add.push({x:b.x,y:b.y-1,z:b.z});
+        }
+        for(const p of add){
+            const rec={x:p.x,y:p.y,z:p.z,t:'solid',row:0,part:'body',block:supportBlock};
+            blocks.push(rec);
+            cell.set(p.x+','+p.y+','+p.z,rec);
+        }
+    }
+    // V.1.11 支撑补齐后复检按钮附着面（幂等）
+    {
+        const cell=new Map();
+        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
+        const solidAt=(x,y,z)=>{
+            const t=cell.get(x+','+y+','+z);
+            if(!t)return false;
+            return t.t==='solid'||t.t==='noteblock'||t.t==='instrument'||t.t==='glass'||t.t==='wool';
+        };
+        const WALLS=[
+            ['east',-1,0,0],['west',1,0,0],
+            ['south',0,0,-1],['north',0,0,1]
+        ];
+        for(const b of blocks){
+            if(b.t!=='button')continue;
+            if(b.face)continue;
+            let done=false;
+            for(const [f,dx,dy,dz] of WALLS){
+                if(solidAt(b.x+dx,b.y+dy,b.z+dz)){b.face='wall';b.facing=f;done=true;break;}
+            }
+            if(!done&&solidAt(b.x,b.y-1,b.z)){b.face='floor';b.facing='north';done=true;}
+            if(!done&&solidAt(b.x,b.y+1,b.z)){b.face='ceiling';b.facing='north';done=true;}
+        }
+    }
+    // V.1.12 最底层整层填充
+    {
+        const cell=new Map();
+        for(const b of blocks)cell.set(b.x+','+b.y+','+b.z,b);
+        let mx=0,mz=0;
+        for(const b of blocks){
+            if(b.x>mx)mx=b.x;
+            if(b.z>mz)mz=b.z;
+        }
+        for(let x=0;x<=mx;x++)for(let z=0;z<=mz;z++){
+            const k=x+',0,'+z;
+            if(cell.has(k))continue;
+            const rec={x,y:0,z,t:'solid',row:0,part:'body',block:supportBlock};
+            blocks.push(rec);
+            cell.set(k,rec);
+        }
+    }
+    // V.1.13 去重（后写覆盖先写，等同 Map 语义）
+    {
+        const byCell=new Map();
+        for(const b of blocks)byCell.set(b.x+','+b.y+','+b.z,b);
+        blocks.length=0;
+        for(const b of byCell.values())blocks.push(b);
+    }
+    // V.1.14 归一
+    let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9;
+    for(const b of blocks){
+        if(b.x<minX)minX=b.x;if(b.x>maxX)maxX=b.x;
+        if(b.y<minY)minY=b.y;if(b.y>maxY)maxY=b.y;
+        if(b.z<minZ)minZ=b.z;if(b.z>maxZ)maxZ=b.z;
+    }
+    noteCount=blocks.reduce((n,b)=>n+(b.t==='noteblock'?1:0),0);
+    for(const b of blocks){b.x-=minX;b.y-=minY;b.z-=minZ;}
+    const size=[maxX-minX+1,maxY-minY+1,maxZ-minZ+1];
+    let dustCells=0;for(const b of blocks)if(b.t==='wire')dustCells++;
+    let repeaters=0;for(const b of blocks)if(b.t==='repeater')repeaters++;
+    const btnPos={x:2-minX,y:(hei-1)-minY,z:3-minZ};
+    return{
+        blocks,size,button:btnPos,style:RS_STYLE_NBS,
+        stats:{supportBlock,maxChain:RS_MAX_CHAIN,slotsPerStep:layers*SLOTS_PER_LAYER,
+               maxSim,rows:1,steps:perCol.length,redstoneTicks:perCol.length,
+               noteCount,dropped:0,skipped:notes.length-inputCount,
+               rowSpan:notesPerRow,dustCells,repeaters,
+               rowPadded:0,rowPadShort:0,rowSplitAdded:0,rowWidthExact:true,
+               rowWidths:[],rowWidthsOk:true,stepTime,
+               nbsClassic:true,notesPerRow,layers,length:len,width:wid,height:hei}
+    };
+}
+// V.2 主入口
+function buildRedstoneLayout(notes,options){
+    const opt=Object.assign({msPerTick:50,rowSpan:64},options||{});
+    if(rsNormalizeStyle(opt.style)===RS_STYLE_NBS)return buildNbsClassicLayout(notes,opt);
+    const rowSpanTarget=rsNormalizeRowSpan(opt.rowSpan);
+    const supportBlock=rsNormalizeBlockId(opt.supportBlock);
+    const {byTick,targets,noteCount:inputCount}=groupRedstoneNotes(notes,opt);
+    if(!inputCount)return null;
+    let maxSim=1;
+    for(const t of targets)maxSim=Math.max(maxSim,byTick.get(t).length);
+    // V.2.3 时间轴
+    const slotsPerStep=2*RS_MAX_CHAIN;
+    const steps=[];
+    let cursor=0;
+    let droppedNotes=0;
+    for(let ti=0;ti<targets.length;ti++){
+        const t=targets[ti];
+        const group=byTick.get(t);
+        let remaining=(t+1)-cursor;
+        if(remaining<1)remaining=1;
+        for(;;){
+            const d=Math.min(RS_MAX_DELAY,remaining);
+            const isFinal=(remaining===d);
+            let mine=null,cl=0;
+            if(isFinal){
+                mine=group.slice(0,slotsPerStep);
+                if(group.length>slotsPerStep)droppedNotes+=group.length-slotsPerStep;
+                cl=Math.max(1,Math.min(RS_MAX_CHAIN,Math.ceil(mine.length/2)));
+            }
+            steps.push({delay:d,notes:mine,cl:cl});
+            cursor+=d;
+            remaining-=d;
+            if(isFinal)break;
+        }
+    }
+    // V.2.4 分行
+    const stepRow=[];
+    let rowPadShort=0;
+    {
+        const rowsIdx=[];
+        {
+            let r=0,used=0;
+            for(let i=0;i<steps.length;i++){
+                const mn=steps[i].cl+1+(steps[i].cl===0?1:0);
+                if(used>0&&used+mn>rowSpanTarget){r++;used=0;}
+                if(!rowsIdx[r])rowsIdx[r]=[];
+                rowsIdx[r].push(i);
+                used+=mn;
+            }
+        }
+        const outSteps=[];
+        for(let ri=0;ri<rowsIdx.length;ri++){
+            const mine=rowsIdx[ri].map(i=>({delay:steps[i].delay,notes:steps[i].notes,cl:steps[i].cl}));
+            const rowLen=()=>{
+                let len=0;
+                for(const s of mine)len+=s.cl+1;
+                if(mine[mine.length-1].cl===0)len+=1;
+                return len;
+            };
+            const short=()=>rowSpanTarget-rowLen();
+            const grow=(k)=>{
+                const lim=(k===mine.length-1)?RS_CHAIN_MAX_TAIL:RS_CHAIN_MAX_MID;
+                while(mine[k].cl<lim&&short()>0)mine[k].cl++;
+            };
+            const growAll=()=>{
+                for(let k=0;k<mine.length;k++)if(mine[k].cl>0)grow(k);
+                for(let k=0;k<mine.length;k++)if(mine[k].cl===0)grow(k);
+            };
+            growAll();
+            let guard=0;
+            while(short()>0&&guard++<1024){
+                const room=short();
+                let best=-1,bestAdd=0;
+                for(let k=0;k<mine.length;k++){
+                    const d=mine[k].delay;
+                    if(d<=1)continue;
+                    const add=d-1;
+                    if(add<=room&&add>bestAdd){best=k;bestAdd=add;}
+                }
+                if(best<0)break;
+                const s=mine[best],d=s.delay;
+                const subs=[];
+                for(let q=0;q<d;q++){
+                    const isLast=(q===d-1);
+                    subs.push({delay:1,notes:isLast?s.notes:null,cl:isLast?s.cl:0});
+                }
+                mine.splice(best,1,...subs);
+                growAll();
+            }
+            const isLastRow=(ri===rowsIdx.length-1);
+            if(isLastRow){
+                let guard2=0;
+                while(short()>0&&guard2++<4096){
+                    const room=short();
+                    const add=Math.min(room-1,RS_CHAIN_MAX_MID);
+                    if(add<0)break;
+                    mine.push({delay:1,notes:null,cl:add});
+                }
+            }
+            const pad=short();
+            if(pad>0)rowPadShort+=pad;
+            for(const s of mine){stepRow.push(ri);outSteps.push(s);}
+        }
+        steps.length=0;
+        for(const s of outSteps)steps.push(s);
+        cursor=0;
+        for(const s of steps)cursor+=s.delay;
+    }
+    // V.2.5 铺设几何
+    const blocks=[];
+    let rowOfPut=0, partOfPut='body';
+    const put=(x,y,z,t,extra)=>{blocks.push(Object.assign({x,y,z,t,row:rowOfPut,part:partOfPut},extra||{}));};
+    const solidAt=(x,z)=>{
+        put(x,RS_POWER_Y,z,'support',{block:supportBlock});
+        put(x,RS_BASE_Y,z,'support',{block:supportBlock});
+    };
+    let row=0,X0=1,dir=1,zR=1;
+    let lastRep=null;
+    let zChainEnd=null;
+    let curRowIdx=-1;
+    for(let si=0;si<steps.length;si++){
+        const st=steps[si];
+        const span=st.cl+1;
+        if(stepRow[si]!==curRowIdx&&curRowIdx!==-1){
+            const zConn=(zChainEnd!==null)?zChainEnd:(lastRep!==null?lastRep+dir:zR);
+            if(zChainEnd===null){
+                put(X0,RS_CIRCUIT_Y,zConn,'wire');
+                solidAt(X0,zConn);
+            }
+            const zCorner=zConn+dir;
+            partOfPut='corner';
+            for(let c=0;c<=RS_ROW_STRIDE;c++){
+                put(X0+c,RS_CIRCUIT_Y,zCorner,'wire');
+                solidAt(X0+c,zCorner);
+            }
+            partOfPut='body';
+            dir=-dir;
+            X0=X0+RS_ROW_STRIDE;
+            zR=zConn;
+            row++;
+            lastRep=null;
+            zChainEnd=null;
+        }
+        if(stepRow[si]!==curRowIdx){curRowIdx=stepRow[si];rowOfPut=curRowIdx;}
+        put(X0,RS_CIRCUIT_Y,zR,'repeater',{facing:dir>0?'north':'south',delay:st.delay});
+        solidAt(X0,zR);
+        lastRep=zR;
+        zChainEnd=null;
+        if(st.cl>0){
+            const zStart=zR+dir;
+            for(let c=0;c<st.cl;c++){
+                const zd=zStart+dir*c;
+                put(X0,RS_CIRCUIT_Y,zd,'wire');
+                solidAt(X0,zd);
+                zChainEnd=zd;
+            }
+            if(st.notes){
+                for(let k=0;k<st.notes.length;k++){
+                    const n=st.notes[k];
+                    const cell=k>>1;
+                    const zd=zStart+dir*cell;
+                    const nx=X0+((k&1)?1:-1);
+                    put(nx,RS_POWER_Y,zd,'noteblock',{ins:n.ins,note:n.note});
+                    put(nx,RS_BASE_Y,zd,'instrument',{ins:n.ins});
+                }
+            }
+        }
+        zR=zR+dir*span;
+    }
+    // V.2.6 按钮与告示牌
+    partOfPut='aux';
+    const firstRep=blocks.find(b=>b.t==='repeater');
+    if(firstRep){
+        const zIn=firstRep.z+(firstRep.facing==='north'?-1:1);
+        put(firstRep.x,RS_CIRCUIT_Y,zIn,'button');
+        solidAt(firstRep.x,zIn);
+        const sx=firstRep.x+1;
+        put(sx,RS_CIRCUIT_Y,zIn,'sign',{text:String(opt.signText||''),rot:RS_SIGN_ROTATION});
+        solidAt(sx,zIn);
+    }
+    // V.2.7 尺寸与平移
+    let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9;
+    for(const b of blocks){
+        if(b.x<minX)minX=b.x;if(b.x>maxX)maxX=b.x;
+        if(b.y<minY)minY=b.y;if(b.y>maxY)maxY=b.y;
+        if(b.z<minZ)minZ=b.z;if(b.z>maxZ)maxZ=b.z;
+    }
+    for(const b of blocks){b.x-=minX;b.y-=minY;b.z-=minZ;}
+    const size=[maxX-minX+1,maxY-minY+1,maxZ-minZ+1];
+    let dustCells=0;
+    for(const b of blocks)if(b.t==='wire')dustCells++;
+    let rowWidthsOk=true;
+    {
+        const m=new Map();
+        for(const b of blocks){
+            if(b.part!=='body')continue;
+            if(b.t!=='wire'&&b.t!=='repeater')continue;
+            if(!m.has(b.row))m.set(b.row,{lo:1e9,hi:-1e9});
+            const e=m.get(b.row);
+            if(b.z<e.lo)e.lo=b.z;
+            if(b.z>e.hi)e.hi=b.z;
+        }
+        for(const e of m.values())if(e.hi-e.lo+1!==rowSpanTarget)rowWidthsOk=false;
+    }
+    return{
+        blocks,size,
+        stats:{supportBlock,slotsPerStep,maxSim,rows:row+1,steps:steps.length,
+               redstoneTicks:cursor,noteCount:inputCount,dropped:droppedNotes,
+               skipped:notes.length-inputCount,rowSpan:rowSpanTarget,
+               dustCells,rowPadShort,rowWidthsOk}
+    };
+}
+
 var CBNoteCore=Object.freeze({
     parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,
-    groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand
+    groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
+    buildRedstoneLayout
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;

@@ -145,3 +145,20 @@ test('连续长序列无间隙且无需展开为函数参数', () => {
     assert.equal(chainCmds.length,1);
     assert.equal(chainCmds[0].cmd,'execute as @a[scores={t=0..149999}] at @s run playsound minecraft:block.note_block.harp record @s ~ ~ ~ 1.00 1.000000');
 });
+
+test('红石两种样式只读原始音符和显式选项，保留打击乐与告示牌文本', () => {
+    const input = frozen(noteSet);
+    for (const style of ['default','nbs']) {
+        const options = frozen({style,msPerTick:80,octaveShift:1,soundMode:'harp',supportBlock:'Oak_Planks',signText:'固定'});
+        const layout = core.buildRedstoneLayout(input,options);
+        assert.deepEqual(core.buildRedstoneLayout(input,options),layout);
+        assert.equal(layout.stats.supportBlock,'minecraft:oak_planks');
+        assert.equal(layout.blocks.find(b => b.t==='sign').text,'固定');
+        const blocks = layout.blocks.filter(b => b.t==='noteblock');
+        assert.deepEqual(blocks.map(b => b.ins).sort(),[0,0,0,2]);
+        assert.ok(blocks.every(b => b.note===24));
+        assert.equal(core.buildRedstoneLayout([],options),null);
+    }
+    const pulses = Array.from({length:800},(_,i) => ({tick:i*2,key:54,instrument:0}));
+    assert.equal(core.buildRedstoneLayout(pulses).blocks.length,6694);
+});

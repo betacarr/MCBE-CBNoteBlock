@@ -73,6 +73,29 @@ try {
         assert.deepEqual(actual,expected);
     }
     console.log('Java 长指令逐段一致',series.length*3,'组');
+    let layoutCount=0;
+    for (const style of ['default','nbs']) for (const soundMode of ['multi','harp','custom']) {
+        for (const octaveShift of [-2,1]) {
+            const options = { style,soundMode,octaveShift,msPerTick:80,rowSpan:32,notesPerRow:12,
+                supportBlock:'oak_planks',signText:'Fixed sign' };
+            const expected = await page.evaluate(({notes,options}) => {
+                // 按旧入口设置页面参数，固定告示牌上的导出时间。
+                currentNotes=notes;
+                previewTimePerTick=options.msPerTick;
+                document.getElementById('rsRowLen').value=options.rowSpan;
+                document.getElementById('rsNotesPerRow').value=options.notesPerRow;
+                document.getElementById('rsStyle').value=options.style;
+                document.getElementById('rsSupportBlock').value=options.supportBlock;
+                document.getElementById('octaveShift').value=options.octaveShift;
+                document.querySelector('[name="soundMode"][value="'+options.soundMode+'"]').checked=true;
+                getRedstoneSignText=()=>options.signText;
+                return buildCurrentRedstoneLayout();
+            },{notes,options});
+            assert.deepEqual(core.buildRedstoneLayout(notes,options),expected,JSON.stringify(options));
+            layoutCount++;
+        }
+    }
+    console.log('红石方块、尺寸与统计完全一致',layoutCount,'组');
     assert.deepEqual(page.errors,[]);
 } finally {
     await base.close();
