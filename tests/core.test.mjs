@@ -162,3 +162,15 @@ test('红石两种样式只读原始音符和显式选项，保留打击乐与�
     const pulses = Array.from({length:800},(_,i) => ({tick:i*2,key:54,instrument:0}));
     assert.equal(core.buildRedstoneLayout(pulses).blocks.length,6694);
 });
+
+test('同刻多个高亮、循环空 tick 及试听索引互不覆盖', () => {
+    const notes = frozen(noteSet);
+    const {chainCmds} = core.compileScore(notes,{loop});
+    const byNote = core.indexNotesByTick(notes);
+    const byCommand = core.indexCommandsByTick(frozen(chainCmds));
+    assert.deepEqual(byNote.get(7),[notes[1],notes[2]]);
+    assert.deepEqual(byCommand.get(7),[1,2]);
+    assert.equal(byCommand.has(21),false);
+    assert.deepEqual(byCommand.get(0),[0]);
+    assert.deepEqual(byCommand.get(20),[0]);
+});

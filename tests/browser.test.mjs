@@ -144,6 +144,113 @@ for (const file of ['dev.html','index.html']) {
         assert.equal(await page.evaluate(() => copiedText),await page.textContent('#cmd-block-1 pre'));
     });
 
+    if (!baseline) check('连锁条数增减、输入失焦直接复制、播放中改名', async page => {
+        await page.check('[name=targetPlatform][value=java]');
+        await upload(page,pulses(800));
+        await page.click('#cmd-block-0 button');
+        await page.click('#importToGameBtn');
+        await page.click('#importCanvas');
+        await page.click('#importCloseBtn');
+        await page.fill('#scoreboardName','abcdefghijklmnop');
+        // 鼠标按下导致计分板框失焦；此时按钮必须仍能收到 click。
+        await page.click('#cmd-block-0 button');
+        assert.equal(await page.locator('#chainList .cmd-block').count(),2);
+        assert.equal(await page.evaluate(() => copiedText),await page.textContent('#cmd-block-0 pre'));
+        assert.equal(await page.evaluate(() => importCopiedSet.size),0);
+        await page.click('#cmd-block-1 button');
+        assert.equal(await page.locator('#chainList .copied.copy-btn').count(),2);
+        const result = await page.evaluate(() => {
+            const input=document.getElementById('scoreboardName');
+            const notes=previewNotes,byTick=previewNotesByTick,buckets=waterfallBuckets;
+            const groups=lastCompilation.prepared.groups;
+            seekToTick(1390);
+            startPreview();
+            const timer=previewTimer,start=playbackStartTime;
+            resetCalls();
+            input.value='!t ';
+            input.dispatchEvent(new Event('change'));
+            input.dispatchEvent(new Event('blur'));
+            flushScoreboardUpdate();
+            updateRenderAndRestoreState();
+            const snapshot={
+                commands:calls.commands,java:calls.java,ticks:calls.ticks,
+                reused:notes===previewNotes&&byTick===previewNotesByTick&&byTick===waterfallBuckets&&
+                    buckets===waterfallBuckets&&groups===lastCompilation.prepared.groups,
+                playing:isPlaying&&timer===previewTimer&&start===playbackStartTime&&previewCurrentTick===1390,
+                highlighted:document.querySelector('#chainList .playing')?.id
+            };
+            pausePreview();
+            return snapshot;
+        });
+        assert.deepEqual(result,{commands:1,java:1,ticks:800,reused:true,playing:true,highlighted:'cmd-block-0'});
+        assert.equal(await page.locator('#chainList .cmd-block').count(),1);
+        assert.equal(await page.locator('#chainList .copied').count(),0);
+        assert.equal(await page.inputValue('#scoreboardName'),'t');
+        await page.click('#copyAll');
+        assert.equal(await page.evaluate(() => copiedText),await page.textContent('#cmd-block-0 pre'));
+    });
+
+    if (!baseline) check('分批渲染过程中切语言并改名，不残留过期片段', async page => {
+        const count = await page.evaluate(() => {
+            const notes=Array.from({length:480},(_,i) =>
+                ({tick:0,key:42+i%30,instrument:Math.floor(i/30),velocity:100}));
+            handleFile(buildNBSFile(notes,1,20,null).bytes.buffer,'nbs');
+            const initial=document.getElementById('chainList').children.length;
+            setLanguage('ja');
+            document.getElementById('scoreboardName').value='next';
+            flushScoreboardUpdate();
+            setLanguage('zh-CN');
+            return initial;
+        });
+        assert.equal(count,200);
+        await page.waitForFunction(() => document.querySelectorAll('#chainList pre').length===480);
+        assert.ok(await page.evaluate(() => {
+            const blocks=Array.from(document.getElementById('chainList').children);
+            return blocks.length===lastChainCmds.length&&blocks.every((b,i) =>
+                b.id==='cmd-block-'+i&&b.querySelector('pre').textContent===lastChainCmds[i].cmd&&
+                b.querySelector('pre').textContent.includes('next=')&&
+                b.querySelector('button').innerText.trim()===t('658f')&&
+                b.querySelector('.cmd-header').textContent.includes(t('5bf6',{n:1})));
+        }));
+    });
+
+    if (!baseline) check('按变更范围更新试听索引，异步复制不得标记新指令', async page => {
+        await upload(page,nbs,'pulse.nbs');
+        const results = await page.evaluate(async () => {
+            const input=document.getElementById('scoreboardName');
+            let resolve;
+            navigator.clipboard.writeText=()=>new Promise(done=>resolve=done);
+            document.querySelector('#cmd-block-0 button').click();
+            input.value='music';
+            flushScoreboardUpdate();
+            resolve();
+            await Promise.resolve();
+            const stale=!!document.querySelector('#cmd-block-0.copied');
+            const steps=[];
+            const change=fn=>{
+                resetCalls();
+                fn();
+                steps.push([calls.commands,calls.indexes,calls.waterfall,calls.layout,waterfallBuckets===previewNotesByTick]);
+            };
+            const shift=value=>{
+                const el=document.getElementById('octaveShift');
+                el.value=value;
+                el.dispatchEvent(new Event('change'));
+            };
+            change(()=>document.getElementById('enableVelocity').click());
+            change(()=>document.querySelector('[name=soundMode][value=harp]').click());
+            change(()=>shift('1'));
+            change(()=>document.querySelector('[name=targetPlatform][value=java]').click());
+            change(()=>shift('-1'));
+            change(()=>shift('-1'));
+            change(()=>document.querySelector('[name=targetPlatform][value=bedrock]').click());
+            return {steps,stale};
+        });
+        assert.equal(results.stale,false);
+        const commandsOnly=[1,0,0,0,true],notesChanged=[1,1,1,0,true];
+        assert.deepEqual(results.steps,[commandsOnly,commandsOnly,commandsOnly,notesChanged,notesChanged,[0,0,0,0,true],notesChanged]);
+    });
+
     check('CBND 下载与投稿前编码保留缓存音高', async (page,t) => {
         await upload(page,pulses(1,0));
         const keys = () => page.evaluate(() => {

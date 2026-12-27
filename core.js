@@ -626,6 +626,26 @@ function compileScore(notes,options={}){
     return {prepared,...compilePrepared(prepared,options)};
 }
 
+// 试听和瀑布图共用音符索引。指令重新分段时只需要替换第二个索引。
+function indexNotesByTick(notes){
+    const index=new Map();
+    for(const note of notes){
+        if(!index.has(note.tick))index.set(note.tick,[]);
+        index.get(note.tick).push(note);
+    }
+    return index;
+}
+function indexCommandsByTick(chainCmds){
+    const index=new Map();
+    chainCmds.forEach((command,i)=>{
+        for(const tick of command.ticks){
+            if(!index.has(tick))index.set(tick,[]);
+            index.get(tick).push(i);
+        }
+    });
+    return index;
+}
+
 // N.1 CBND 乐器顺序
 const CBND_INSTRUMENT_ORDER=['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling'];
 function getCBNDInstrumentId(instrumentName){const idx=CBND_INSTRUMENT_ORDER.indexOf(instrumentName);return idx===-1?0:idx;}
@@ -1420,6 +1440,6 @@ var CBNoteCore=Object.freeze({
     parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
-    buildRedstoneLayout
+    indexNotesByTick,indexCommandsByTick,buildRedstoneLayout
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;

@@ -204,6 +204,8 @@
         .seq-num{display:inline-block;background:var(--ink);color:var(--sheet);font-family:var(--font-mono);font-size:.625rem;padding:1px 6px;border-radius:0;margin-right:2px;font-variant-numeric:tabular-nums}
         .cmd-header b{font-family:var(--font-ui);font-weight:600;font-size:.75rem}
         button.copy-btn{margin:0 0 0 auto;padding:3px 8px;font-size:.6875rem;font-family:var(--font-mono);font-weight:500;background:transparent;border:1px solid var(--rule);color:var(--ink-2)}
+        /* 失焦时可能更换按钮图标，按下与释放都要命中按钮本身。 */
+        button.copy-btn > *{pointer-events:none}
         button.copy-btn:hover:not(:disabled){background:var(--ink);border-color:var(--ink);color:var(--sheet)}
         .cmd-block.copied button.copy-btn{background:transparent;border-color:var(--ink-2);color:var(--muted)}
         .btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px}
@@ -1264,25 +1266,8 @@ async function playNoteSynthesizer(note){
 }
 // F.3 预览索引与高亮
 function buildPreviewIndexes(notes,chainCmds){
-    previewNotesByTick=new Map();
-    for(let i=0;i<notes.length;i++){
-        const n=notes[i];
-        let arr=previewNotesByTick.get(n.tick);
-        if(!arr){arr=[];previewNotesByTick.set(n.tick,arr);}
-        arr.push(n);
-    }
-    chainCmdByTick=new Map();
-    if(chainCmds){
-        for(let i=0;i<chainCmds.length;i++){
-            const ticks=chainCmds[i].ticks;
-            for(let j=0;j<ticks.length;j++){
-                const t=ticks[j];
-                let arr=chainCmdByTick.get(t);
-                if(!arr){arr=[];chainCmdByTick.set(t,arr);}
-                arr.push(i);
-            }
-        }
-    }
+    previewNotesByTick=indexNotesByTick(notes);
+    chainCmdByTick=indexCommandsByTick(chainCmds||[]);
 }
 function playNoteAtTick(tick){
     const arr=previewNotesByTick.get(tick);
@@ -1480,7 +1465,8 @@ function stopPreview(){
     playBtn.innerHTML=`${ICON_PLAY} ${t("29ab")}`;
     playBtn.classList.remove('running');
     document.getElementById('stopBtn').disabled=true;
-    document.querySelectorAll('.cmd-block').forEach(b=>b.classList.remove('playing'));
+    document.querySelectorAll('.cmd-block.playing').forEach(b=>b.classList.remove('playing'));
+    window._lastHighlighted=null;
     if(typeof clearWaterfall==='function')clearWaterfall();
 }
 function updateSpeed(){
@@ -1504,6 +1490,8 @@ function updateSpeed(){
 function escapeHtml(str){return String(str).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function copyToClipboard(text,btn,block){
     const done=()=>{
+        // 写入剪贴板期间可能已经改名或换曲，旧请求不能标记新指令。
+        if(block&&(!block.isConnected||block.querySelector('pre')?.textContent!==text))return;
         if(btn&&!btn.classList.contains('copied')){btn.classList.add('copied');btn.innerHTML=`${ICON_CHECK} <span data-i18n="8dc2">${t("8dc2")}</span>`;}
         if(block&&!block.classList.contains('copied'))block.classList.add('copied');
     };
@@ -1537,8 +1525,7 @@ function getScoreboardName(){
 function getScoreboardCommands(){
     return scoreboardCommands(getScoreboardName());
 }
-function refreshScoreboardExamples(){
-    const {name,resetCmd,cycleCmd}=getScoreboardCommands();
+function refreshScoreboardExamples({name,resetCmd,cycleCmd}=getScoreboardCommands()){
     document.getElementById('chatAddObj').textContent='/scoreboard objectives add '+name+' dummy';
     document.getElementById('chatSetZero').textContent='/'+resetCmd;
     document.getElementById('pulseReset').textContent=resetCmd;
@@ -1569,7 +1556,6 @@ let currentLoop=null;
 // H.2 渲染结果
 let lastChainCmds=[];
 let chainRenderToken=0;
-let preserveChainDom=false;
 function renderCommandLabels(block,c){
     const detail=block.querySelector('.cmd-detail');
     const hint=block.lastElementChild;
@@ -1585,23 +1571,39 @@ function renderCommandLabels(block,c){
     }
 }
 function fillCommandBlock(block,c,i){
-    block.className='cmd-block';
-    block.id=`cmd-block-${i}`;
-    block.innerHTML=`<div class="cmd-header"><span class="seq-num">#${c.seq}</span><span><b></b></span><span class="cmd-detail" style="color:var(--text-secondary)"></span><button class="copy-btn" data-idx="${i}">${ICON_COPY} <span data-i18n="658f">${t("658f")}</span></button></div><pre></pre><div style="font-size:11px;color:var(--text-secondary)"></div>`;
+    if(!block.id){
+        block.className='cmd-block';
+        block.id=`cmd-block-${i}`;
+        block.innerHTML=`<div class="cmd-header"><span class="seq-num">#${c.seq}</span><span><b></b></span><span class="cmd-detail" style="color:var(--text-secondary)"></span><button class="copy-btn" data-idx="${i}">${ICON_COPY} <span data-i18n="658f">${t("658f")}</span></button></div><pre></pre><div style="font-size:11px;color:var(--text-secondary)"></div>`;
+    }
     if(!c.isLoop)block.querySelector('b').innerHTML=`${ICON_NOTE} ${c.noteName} → ${c.shiftedNoteName}`;
-    block.querySelector('pre').textContent=c.cmd;
+    const pre=block.querySelector('pre');
+    if(pre.textContent!==c.cmd){
+        pre.textContent=c.cmd;
+        if(block.classList.contains('copied')){
+            block.classList.remove('copied');
+            const btn=block.querySelector('.copy-btn');
+            btn.classList.remove('copied');
+            btn.innerHTML=`${ICON_COPY} <span data-i18n="658f">${t("658f")}</span>`;
+        }
+    }
     renderCommandLabels(block,c);
+    if(window._lastHighlighted?.includes(i))block.classList.add('playing');
 }
-function renderChainListChunked(chainCmds){
+function renderChainListChunked(chainCmds,reuse=false){
     const listEl=document.getElementById('chainList');
     const token=++chainRenderToken;
-    if(preserveChainDom&&listEl.children.length===chainCmds.length){
-        for(let i=0;i<chainCmds.length;i++)fillCommandBlock(listEl.children[i],chainCmds[i],i);
+    if(!chainCmds.length){
+        listEl.innerHTML='<div class="cmd-block" data-i18n="fce7">'+t("fce7")+'</div>';
         return;
     }
-    listEl.innerHTML='';
-    const CHUNK=200;
+    // 失焦提交计分板名时保留正在点击的复制按钮，连同正文一起刷新元数据。
+    if(!reuse||listEl.firstElementChild?.id!=='cmd-block-0')listEl.replaceChildren();
+    while(listEl.children.length>chainCmds.length)listEl.lastElementChild.remove();
     let i=0;
+    for(;i<listEl.children.length;i++)fillCommandBlock(listEl.children[i],chainCmds[i],i);
+    if(i===chainCmds.length)return;
+    const CHUNK=200;
     (function next(){
         if(token!==chainRenderToken)return;
         const frag=document.createDocumentFragment();
@@ -1647,38 +1649,53 @@ function renderScoreStats(){
     stats.removeAttribute('data-i18n');
     stats.innerHTML=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${escapeHtml(name||'')} | ${t("0cee",{n:notes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:octaveShift})}${octaveNote}${loopTag}</span>`;
 }
+// 新曲谱才重置播放游标和计时器。参数变更只替换受影响的数据。
 function renderScore(notes,songLength,songName,timePerTick,options){
-    if(!notes||notes.length===0)return false;
-    wavProgressReset();
-    const {prepared,cycleCmd,chainCmds}=compileScore(notes,options);
-    const {previewNotes:renderNotes,effectiveOctaveShift}=prepared;
-    const instrumentNames=[...new Set(renderNotes.map(n=>n.instrument))].map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
-    lastCompilation={notes,options,prepared,songName,instrumentNames};
-    document.querySelector('#cycleCmd pre').textContent=cycleCmd;
-    lastChainCmds=chainCmds;
-    buildPreviewIndexes(renderNotes,chainCmds);
-    if(chainCmds.length===0)document.getElementById('chainList').innerHTML='<div class="cmd-block" data-i18n="fce7">'+t("fce7")+'</div>';
-    else renderChainListChunked(chainCmds);
-    previewNotes=renderNotes;
+    if(!notes||!notes.length)return false;
+    const result=compileScore(notes,options);
+    if(isPlaying)stopPreview();
+    window._lastHighlighted=null;
     previewSongLength=songLength;
-    previewHarpOnly=options.soundMode!=='multi';
     previewCurrentTick=0;
-    if(timePerTick!==undefined)previewTimePerTick=timePerTick;
-    else previewTimePerTick=50;
+    previewTimePerTick=timePerTick??50;
     document.getElementById('playBtn').disabled=false;
     document.getElementById('stopBtn').disabled=true;
-    document.getElementById('tickDisplay').innerText=`Tick: 0 / ${songLength}`;
-    document.getElementById('progressFill').style.width='0%';
-    cachedOctaveShift=effectiveOctaveShift;
-    renderScoreStats();
+    updateProgressVisual(0);
+    wavProgressReset();
+    const instruments=[...new Set(notes.map(n=>n.instrument))];
+    const instrumentNames=instruments.map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
+    lastCompilation={notes,options,prepared:result.prepared,songName,instrumentNames};
+    applyCompiledCommands(result,true);
     ensureAudioChain();
-    if(typeof initWaterfall==='function'){initWaterfall(renderNotes,songLength);requestWaterfallDraw();}
     wizRender();
-    importSeq=0;
-    importCopiedSet.clear();
-    if(typeof drawImportCanvas==='function')drawImportCanvas();
-    if(typeof updateImportNav==='function')updateImportNav();
     return true;
+}
+function applyCompiledCommands(result,newSong){
+    const {prepared,options}=lastCompilation;
+    const {chainCmds}=result;
+    const notesChanged=newSong||previewNotes!==prepared.previewNotes;
+    const commandsChanged=newSong||lastChainCmds.length!==chainCmds.length||
+        chainCmds.some((c,i)=>c.cmd!==lastChainCmds[i].cmd);
+    const restoreHighlight=!newSong&&(isPlaying||window._lastHighlighted);
+    previewNotes=prepared.previewNotes;
+    previewHarpOnly=options.soundMode!=='multi';
+    cachedOctaveShift=prepared.effectiveOctaveShift;
+    lastChainCmds=chainCmds;
+    if(notesChanged){
+        buildPreviewIndexes(previewNotes,chainCmds);
+        initWaterfall(previewNotes,previewSongLength);
+    }else{
+        chainCmdByTick=indexCommandsByTick(chainCmds);
+    }
+    refreshScoreboardExamples(result);
+    renderChainListChunked(chainCmds,!newSong);
+    if(restoreHighlight)highlightPlayingCommand(previewCurrentTick);
+    renderScoreStats();
+    if(commandsChanged){
+        importSeq=0;
+        importCopiedSet.clear();
+        updateImportNav();
+    }
 }
 // I 文件处理
 // I.1 当前解析状态
@@ -1708,7 +1725,6 @@ function loadScore(arrayBuffer,fileType,enableSnap=document.getElementById('enab
         reportError(t("08f4"),{el:'stats'});
         return false;
     }
-    if(isPlaying)stopPreview();
     currentFileArrayBuffer=arrayBuffer;
     currentFileType=fileType;
     document.getElementById('enableSnap').disabled=fileType!=='midi';
@@ -1735,22 +1751,26 @@ function handleFile(arrayBuffer,fileType){
         return false;
     }
 }
-// I.3 重新渲染并恢复状态
+// I.3 相同参数不重复刷新。仅 Java 移调或切换平台需要重新映射试听音符。
 function updateRenderAndRestoreState(){
     if(!currentNotes.length)return;
-    const wasPlaying=isPlaying;
-    const currentTick=previewCurrentTick;
-    if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
-    renderScore(currentNotes,previewSongLength,currentSongName,previewTimePerTick,readCommandOptions());
-    previewCurrentTick=Math.min(currentTick,previewSongLength-1);
-    if(previewCurrentTick<0)previewCurrentTick=0;
-    updateProgressVisual(previewCurrentTick);
-    if(wasPlaying)startPreview();
-    else{
-        document.getElementById('stopBtn').disabled=true;
-        document.getElementById('playBtn').innerHTML=`${ICON_PLAY} ${t("29ab")}`;
-        document.getElementById('playBtn').classList.remove('running');
+    const options=readCommandOptions();
+    if(matchesCompilation(currentNotes,options))return;
+    if(!lastCompilation||lastCompilation.notes!==currentNotes){
+        return renderScore(currentNotes,previewSongLength,currentSongName,previewTimePerTick,options);
     }
+    const previous=lastCompilation.options;
+    const shiftChanged=options.octaveShift!==previous.octaveShift;
+    const remap=options.platform!==previous.platform||(options.platform==='java'&&shiftChanged);
+    let prepared=lastCompilation.prepared;
+    if(remap)prepared=prepareNotes(currentNotes,options);
+    else if(shiftChanged)prepared={...prepared,effectiveOctaveShift:options.octaveShift};
+    const result=compilePrepared(prepared,options);
+    lastCompilation={...lastCompilation,options,prepared};
+    applyCompiledCommands(result,false);
+    updateBlockLayoutHint();
+    if(remap||shiftChanged||options.soundMode!==previous.soundMode)wavProgressReset();
+    if(shiftChanged||options.soundMode!==previous.soundMode)updateRedstoneInfo();
 }
 // J 事件绑定
 // J.1 文件选择
@@ -1780,31 +1800,17 @@ document.getElementById('playBtn').addEventListener('click',function(){
 document.getElementById('stopBtn').addEventListener('click',stopPreview);
 document.getElementById('previewSpeed').addEventListener('input',updateSpeed);
 // J.3 移调与音色模式
-document.getElementById('octaveShift').addEventListener('change',function(){
-    cachedOctaveShift=parseInt(this.value)||0;
-    updateRenderAndRestoreState();
-});
+document.getElementById('octaveShift').addEventListener('change',updateRenderAndRestoreState);
 function bindScoreboardInput(){
     const el=document.getElementById('scoreboardName');
-    let lastName=getScoreboardName();
     function update(){
-        const name=getScoreboardName();
-        if(name===lastName)return;
-        lastName=name;
-        refreshScoreboardExamples();
-        preserveChainDom=true;
-        try{updateRenderAndRestoreState();}finally{preserveChainDom=false;}
-    }
-    window.flushScoreboardUpdate=function(){
         el.value=getScoreboardName();
-        update();
-    };
-    function schedule(){
-        el.value=getScoreboardName();
-        update();
+        if(!currentNotes.length)refreshScoreboardExamples();
+        else if(el.value!==lastCompilation?.options.scoreboardName)updateRenderAndRestoreState();
     }
-    el.addEventListener('change',schedule);
-    el.addEventListener('blur',schedule);
+    window.flushScoreboardUpdate=update;
+    el.addEventListener('change',update);
+    el.addEventListener('blur',update);
 }
 bindScoreboardInput();
 document.querySelectorAll('input[name="soundMode"]').forEach(radio=>{
@@ -1900,7 +1906,7 @@ window.addEventListener('DOMContentLoaded',function(){
         if(window.flushScoreboardUpdate)window.flushScoreboardUpdate();
         const idx=parseInt(btn.dataset.idx,10);
         const block=document.getElementById(`cmd-block-${idx}`);
-        copyToClipboard(lastChainCmds[idx].cmd,btn,block);
+        if(block&&lastChainCmds[idx])copyToClipboard(lastChainCmds[idx].cmd,block.querySelector('.copy-btn'),block);
     });
     preloadAllSamples();
     initWaterfall(null,0);
@@ -1937,15 +1943,7 @@ function initWaterfall(notes,songLength){
     waterfallCtx=canvas.getContext('2d');
     waterfallHeight=WF_BASE_HEIGHT;
     waterfallAllNotes=notes||[];
-    waterfallBuckets=new Map();
-    if(waterfallAllNotes.length>0){
-        for(let i=0;i<waterfallAllNotes.length;i++){
-            const n=waterfallAllNotes[i];
-            let arr=waterfallBuckets.get(n.tick);
-            if(!arr){arr=[];waterfallBuckets.set(n.tick,arr);}
-            arr.push(n);
-        }
-    }
+    waterfallBuckets=notes===previewNotes?previewNotesByTick:indexNotesByTick(waterfallAllNotes);
     if(waterfallAllNotes.length>0){
         let minKey=Infinity,maxKey=-Infinity;
         for(const n of waterfallAllNotes){if(n.key<minKey)minKey=n.key;if(n.key>maxKey)maxKey=n.key;}
