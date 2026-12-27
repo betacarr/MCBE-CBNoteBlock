@@ -156,6 +156,13 @@ def fixture(count=36, spacing=20):
     return b'MThd' + struct.pack('>IHHH', 6, 0, 1, 100) + b'MTrk' + struct.pack('>I', len(track)) + track
 
 
+def two_instruments():
+    """PPQ 10. The two programs map their keys to one pitch, separated by 11 ticks."""
+    track = bytes((0, 0xc0, 0, 0, 0x90, 60, 90, 1, 0x80, 60, 0,
+                   10, 0xc0, 8, 0, 0x90, 84, 90, 1, 0x80, 84, 0, 0, 0xff, 0x2f, 0))
+    return b'MThd' + struct.pack('>IHHH', 6, 0, 1, 10) + b'MTrk' + struct.pack('>I', len(track)) + track
+
+
 def drop(page, name, data):
     page.evaluate("""([name,data])=>{
         const transfer=new DataTransfer();
@@ -431,6 +438,139 @@ def check_seek(page):
     page.wait_for_function("previewCurrentTick>previewSongLength*.5 && waterfallDisplayTick===previewCurrentTick-.5")
     page.click('#stopBtn')
     page.click('#tab3d')
+
+
+def check_model_snapshot(browser, filename, fallback):
+    """Observe real rendered frames. The visible layout owns picking, highlighting and follow."""
+    errors = []
+    page = offline_page(browser, filename, errors, viewport=dict(width=1280, height=840),
+                        reduced_motion='reduce', locale='zh-CN')
+    if fallback:
+        page.add_init_script("""const get=HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext=function(type,...args){
+                return type==='webgl2'?null:get.call(this,type,...args);
+            };""")
+    page.goto(SITE + filename + '?notice=false')
+    page.wait_for_selector('#loadingOverlay', state='hidden')
+    page.evaluate("""() => {
+        const observe=(make,name)=>(...args)=>{
+            const render=make(...args);
+            return (frame,geo,active,...rest)=>{
+                render(frame,geo,active,...rest);
+                window.drawn={frame,geo,active,name};
+                if(isPlaying && previewCurrentTick===11 && active.size)
+                    window.playingBlocks=[...active].map(i=>geo.blocks[i].index);
+            };
+        };
+        makeGLRenderer=observe(makeGLRenderer,'WebGL');
+        makeCanvasRenderer=observe(makeCanvasRenderer,'Canvas 2D');
+        window.pointAt=(type,n)=>{
+            const {frame,geo,active}=drawn;
+            const b=geo.blocks.find(b=>b.t===type && (type==='chain'?b.index:b.tick)===n);
+            if(!b)return null;
+            const [x,y]=frame.project(b.x+.5,b.y*(1+geo.separation)+.5,b.z+.5);
+            const rect=document.querySelector('#scene').getBoundingClientRect();
+            return {x:x+rect.left,y:y+rect.top,lit:active.has(geo.blocks.indexOf(b)),
+                    centered:Math.hypot(x-frame.rect.x,y-frame.rect.y)<1};
+        };
+    }""")
+    drop(page, 'mapping.mid', two_instruments())
+    page.wait_for_selector('#scene')
+    page.select_option('#camera', 'top')
+    page.wait_for_function('window.drawn?.frame.normal[1]===1 && pointAt("chain",1)')
+    renderer = page.evaluate('drawn.name')
+    if fallback:
+        assert renderer == 'Canvas 2D'
+    elif page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+        assert renderer == 'WebGL'
+
+    def inspect(kind, n):
+        pos = page.evaluate('args=>pointAt(...args)', [kind, n])
+        page.mouse.move(pos['x'], pos['y'])
+        page.wait_for_selector('#blockTip')
+        tip = page.inner_text('#blockTip')
+        assert 'Tick 11' in tip, tip
+        return pos
+
+    def locate(kind, n):
+        pos = inspect(kind, n)
+        page.mouse.click(pos['x'], pos['y'])
+        page.wait_for_function('args=>previewCurrentTick===11 && pointAt(...args)?.lit', arg=[kind, n])
+        page.click('#displayMenu summary')
+        page.check('#follow')
+        page.keyboard.press('Escape')
+        page.wait_for_function('args=>pointAt(...args)?.centered', arg=[kind, n])
+
+    def play(n):
+        page.select_option('#speedPreset', '0.5')
+        page.evaluate('window.playingBlocks=null;seekToTick(10)')
+        page.click('#playBtn')
+        page.wait_for_function('window.playingBlocks')
+        assert page.evaluate('playingBlocks') == [n]
+        page.click('#playBtn')
+        page.evaluate('seekToTick(11)')
+
+    assert page.evaluate('lastChainCmds.map(c=>c.ticks)') == [[0], [11]]
+    inspect('chain', 1)
+    page.click('#displayMenu summary')
+    page.uncheck('#autoRefresh')
+    page.keyboard.press('Escape')
+    page.click('input[name=soundMode][value=harp]')
+    page.wait_for_selector('#refreshModel')
+    assert page.is_disabled('#snapshot') and page.evaluate('lastChainCmds.map(c=>c.ticks)') == [[0, 11]]
+    locate('chain', 1)
+    play(1)
+    # The merged first command must now own both ticks. At tick 1 its next target is 11.
+    page.click('#refreshModel')
+    page.wait_for_function("!pointAt('chain',1) && pointAt('chain',0)?.lit")
+    assert page.is_enabled('#snapshot') and page.is_hidden('#refreshModel')
+    assert page.is_checked('#follow'), 'refresh dropped the active follow mode'
+    page.wait_for_function("pointAt('chain',0)?.centered")
+    page.click('#fit')
+    page.wait_for_function("!pointAt('chain',0).centered")
+    page.evaluate('seekToTick(1)')
+    locate('chain', 0)
+    play(0)
+    page.click('#fit')
+    page.click('input[name=soundMode][value=multi]')
+    page.click('#displayMenu summary')
+    page.check('#autoRefresh')
+    page.keyboard.press('Escape')
+    page.wait_for_function("pointAt('chain',1)?.lit && !pointAt('chain',0).lit")
+    # Filtering an old vertical model rebuilds the visible geometry from its original mapping.
+    page.select_option('#cmdLayout', 'vertical')
+    page.click('#displayMenu summary')
+    page.uncheck('#autoRefresh')
+    page.keyboard.press('Escape')
+    page.click('input[name=soundMode][value=harp]')
+    page.click('#displayMenu summary')
+    page.select_option('#sliceLayer', '2')
+    page.wait_for_function("!pointAt('chain',1) && pointAt('chain',0)")
+    assert page.evaluate('!drawn.geo.ticks.has(11) && !drawn.active.size')
+    page.select_option('#sliceLayer', 'all')
+    page.wait_for_function("pointAt('chain',1)?.lit && !pointAt('chain',0).lit")
+    page.keyboard.press('Escape')
+    # Redstone carries ticks on the blocks. Re-filtering the stale geometry must preserve them.
+    page.click('#goalRs')
+    page.wait_for_function("pointAt('noteblock',11)")
+    page.click('#displayMenu summary')
+    page.uncheck('#autoRefresh')
+    page.keyboard.press('Escape')
+    page.select_option('#rsStyle', 'nbs')
+    page.wait_for_selector('#refreshModel')
+    page.click('#displayMenu summary')
+    page.uncheck('#showSupports')
+    page.keyboard.press('Escape')
+    page.evaluate('seekToTick(1)')
+    locate('noteblock', 11)
+    page.evaluate('window.oldGeometry=drawn.geo')
+    page.click('#refreshModel')
+    page.wait_for_function("drawn.geo!==oldGeometry && pointAt('noteblock',11)?.lit")
+    assert page.is_checked('#follow')
+    page.wait_for_function("pointAt('noteblock',11)?.centered")
+    assert not errors, errors
+    page.close()
+    print(filename, 'manual refresh picking, highlighting and follow passed', renderer)
 
 
 def check_playback(page):
@@ -936,6 +1076,14 @@ def check_upload(browser, filename):
     page.click('#publish')
     page.select_option(kind, '2')
     page.select_option(license_type, '3')
+    page.keyboard.press('Escape')
+    drop(page, 'replacement.mid', fixture(8))
+    page.wait_for_function("originalFileName==='replacement'")
+    page.click('#publish')
+    assert upload_fields(page) == ['replacement', '', '', '']
+    assert page.is_disabled('#apiUploadBtn') and len(pending_quota) == 1
+    page.select_option(kind, '2')
+    page.select_option(license_type, '3')
     pending_quota.pop().fulfill(status=503, json=dict(ok=False), headers=CORS)
     page.wait_for_function("!document.querySelector('#apiUploadBtn').disabled")
     assert page.inner_text('#apiSourceRule') == 'Required'
@@ -947,6 +1095,337 @@ def check_upload(browser, filename):
     assert not errors, errors
     page.close()
     print(filename, 'upload validation and requests passed (mocked)')
+
+
+def upload_fields(page):
+    return page.evaluate("""() => ['Name','SourceType','LicenseType','Source'].map(
+        key=>document.getElementById('apiUpload'+key).value)""")
+
+
+def fill_draft(page, title):
+    page.fill('#apiUploadName', 'Title-' + title)
+    page.select_option('#apiUploadSourceType', '2')
+    page.select_option('#apiUploadLicenseType', '3')
+    page.fill('#apiUploadSource', 'credit-' + title)
+    return ['Title-' + title, '2', '3', 'credit-' + title]
+
+
+class UploadSession:
+    """Hold a specific fetch and observe completion of the real click handler without sleeping."""
+
+    def __init__(self, browser, filename):
+        self.errors, self.checks, self.posts = [], [], []
+        self.hold = self.pending = None
+        self.check_reply = (200, dict(ok=True, exists=False))
+        self.page = offline_page(browser, filename, self.errors, self.serve, locale='zh-CN',
+                                 viewport=dict(width=1280, height=800))
+        self.page.add_init_script("""window.addEventListener('DOMContentLoaded',()=>{
+            const submit=apiUploadCurrentSong;
+            window.uploadTasks=[];
+            apiUploadCurrentSong=(...args)=>{
+                const id=uploadTasks.push(false)-1;
+                return submit(...args).finally(()=>{uploadTasks[id]=true;});
+            };
+        })""")
+        self.page.goto(SITE + filename + '?notice=false')
+        self.page.wait_for_function('apiOnline===true && !navigator.onLine')
+        self.load('A.mid', 6)
+
+    def serve(self, route, url):
+        req = route.request
+        if url.path == '/api/health':
+            route.fulfill(json=dict(ok=True, count=1), headers=CORS)
+            return
+        if url.path == '/api/upload/quota':
+            route.fulfill(json=dict(ok=True, data={}), headers=CORS)
+            return
+        if url.path == '/api/upload/check' and req.method == 'GET':
+            self.checks.append(parse_qs(url.query))
+            stage, reply = 'check', self.check_reply
+        elif url.path == '/api/upload' and req.method == 'POST':
+            self.posts.append((parse_qs(url.query), req.post_data_buffer))
+            stage, reply = 'post', (200, dict(ok=True, status='pending', id=9876))
+        else:
+            route.abort()
+            return
+        if stage == self.hold:
+            self.hold, self.pending = None, route
+            self.page.evaluate('window.heldRequest=true')
+        elif isinstance(reply[1], str):
+            route.fulfill(status=reply[0], body=reply[1], headers=CORS)
+        else:
+            route.fulfill(status=reply[0], json=reply[1], headers=CORS)
+
+    def load(self, name, count, drag=False):
+        page = self.page
+        if page.is_visible('#uploadDialog'):
+            page.keyboard.press('Escape')
+        if drag:
+            drop(page, name, fixture(count))
+        else:
+            page.set_input_files('#fileInput', dict(name=name, mimeType='audio/midi', buffer=fixture(count)))
+        page.wait_for_function('n=>currentNotes.length===n', arg=count)
+        page.click('#publish')
+        page.wait_for_function('apiRightsLoaded')
+
+    def submit(self, hold=None):
+        page = self.page
+        task = page.evaluate('window.heldRequest=false;uploadTasks.length')
+        assert page.is_enabled('#apiUploadBtn'), 'another score still owns the submit button'
+        self.hold = hold
+        page.click('#apiUploadBtn')
+        if hold:
+            page.wait_for_function('window.heldRequest')
+            route, self.pending = self.pending, None
+            return task, route
+        self.wait(task)
+
+    def wait(self, task):
+        self.page.wait_for_function('i=>uploadTasks[i]', arg=task)
+        assert not self.errors, self.errors
+
+    def close(self):
+        assert not self.errors, self.errors
+        self.page.close()
+
+
+def check_upload_drafts(browser, filename):
+    """Only a different, successfully parsed file starts a clean draft."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    a = fill_draft(page, 'A')
+    page.keyboard.press('Escape')
+    page.click('#prefs')
+    page.select_option('#langSelect', 'en')
+    page.keyboard.press('Escape')
+    page.select_option('#octaveShift', '1')
+    page.click('#enableSnap')
+    page.click('#playBtn')
+    page.wait_for_function('isPlaying')
+    page.click('#playBtn')
+    page.click('#publish')
+    assert upload_fields(page) == a
+    page.keyboard.press('Escape')
+    for bad in (b'not a score', fixture(0)):
+        drop(page, 'broken.mid', bad)
+        page.wait_for_selector('.toast.t-error')
+        assert page.evaluate("originalFileName==='A' && currentNotes.length===6")
+        assert upload_fields(page) == a
+        page.evaluate("document.getElementById('toastStack').replaceChildren()")
+    sample_a = bytes(page.evaluate('Array.from(apiBuildCBNDBytes())'))
+    session.load('B.mid', 12, drag=True)
+    sample_b = bytes(page.evaluate('Array.from(apiBuildCBNDBytes())'))
+    assert sample_a != sample_b
+    assert upload_fields(page) == ['B', '', '', ''], upload_fields(page)
+    assert page.is_hidden('#apiUploadSource') and not page.text_content('#apiUploadStatus')
+    session.submit()
+    assert not session.posts and not session.checks
+    page.select_option('#apiUploadSourceType', '1')
+    page.select_option('#apiUploadLicenseType', '4')
+    session.submit()
+    assert session.posts == [(dict(name=['B.cbnd'], sourceType=['1'], licenseType=['4']), sample_b)]
+    assert '9876' in page.inner_text('#apiUploadStatus')
+    # Same name, different bytes. A recent selection can also reuse an earlier ArrayBuffer.
+    session.load('B.mid', 14)
+    assert upload_fields(page) == ['B', '', '', ''] and not page.text_content('#apiUploadStatus')
+    fill_draft(page, 'B')
+    page.keyboard.press('Escape')
+    page.select_option('#recentSongs', label='A.mid')
+    page.click('#publish')
+    assert upload_fields(page) == ['A', '', '', ''] and page.evaluate('currentNotes.length===6')
+    # A late digest must not start even a precheck for an obsolete file.
+    fill_draft(page, 'A')
+    page.evaluate("""()=>{
+        const digest=apiSha256Hex;
+        apiSha256Hex=async bytes=>{
+            apiSha256Hex=digest;
+            await new Promise(resolve=>{window.releaseHash=resolve;});
+            return digest(bytes);
+        };
+    }""")
+    task = page.evaluate('uploadTasks.length')
+    page.click('#apiUploadBtn')
+    session.load('draft.v2.mid', 18)
+    page.evaluate('releaseHash()')
+    session.wait(task)
+    assert len(session.checks) == len(session.posts) == 1
+    assert page.input_value('#apiUploadName') == 'draft.v2'
+    page.select_option('#apiUploadSourceType', '1')
+    page.select_option('#apiUploadLicenseType', '1')
+    session.submit()
+    assert session.posts[-1][0]['name'] == ['draft.v2.cbnd']
+    session.close()
+    print(filename, 'upload draft ownership passed (mocked)')
+
+
+def check_upload_races(browser, filename):
+    """A held precheck may not submit a previous score or restore a superseded button."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    fill_draft(page, 'A')
+    task_a, check_a = session.submit('check')
+    session.load('B.mid', 12)
+    b = fill_draft(page, 'B')
+    check_a.fulfill(json=dict(ok=True, exists=False), headers=CORS)
+    session.wait(task_a)
+    assert not session.posts, 'precheck for A still sent a POST after B loaded'
+    assert upload_fields(page) == b and not page.text_content('#apiUploadStatus')
+    assert page.is_enabled('#apiUploadBtn') and not page.locator('.toast').count()
+    task_b, post_b = session.submit('post')
+    session.load('C.mid', 20, drag=True)
+    c = fill_draft(page, 'C')
+    task_c, check_c = session.submit('check')
+    status = page.text_content('#apiUploadStatus')
+    post_b.fulfill(json=dict(ok=True, status='pending', id=2222), headers=CORS)
+    session.wait(task_b)
+    assert upload_fields(page) == c and page.text_content('#apiUploadStatus') == status
+    assert page.is_disabled('#apiUploadBtn') and page.get_attribute('#apiUploadBtn', 'aria-busy') == 'true'
+    assert not page.locator('.toast').count()
+    check_c.fulfill(json=dict(ok=True, exists=False), headers=CORS)
+    session.wait(task_c)
+    assert '9876' in page.text_content('#apiUploadStatus') and page.is_enabled('#apiUploadBtn')
+    assert [params['name'] for params, _ in session.posts] == [['Title-B.cbnd'], ['Title-C.cbnd']]
+    page.evaluate("document.getElementById('toastStack').replaceChildren()")
+    # C -> D -> C brings back the same buffer. Neither an old failure nor a precheck is current.
+    for stage in ('post', 'check'):
+        fill_draft(page, 'old-C')
+        task, route = session.submit(stage)
+        count = len(session.posts)
+        page.evaluate('window.oldBuffer=currentFileArrayBuffer')
+        session.load('D.mid', 24)
+        page.keyboard.press('Escape')
+        page.select_option('#recentSongs', label='C.mid')
+        page.click('#publish')
+        assert page.evaluate('oldBuffer===currentFileArrayBuffer')
+        newer = fill_draft(page, 'new-C')
+        if stage == 'check':
+            route.abort()
+        else:
+            route.fulfill(status=429, json=dict(ok=False, error=dict(code='QUOTA_EXCEEDED')), headers=CORS)
+        session.wait(task)
+        assert upload_fields(page) == newer and not page.text_content('#apiUploadStatus')
+        assert len(session.posts) == count and not page.locator('.toast').count()
+    session.close()
+    print(filename, 'out-of-order uploads across scores passed (mocked)')
+
+
+def check_upload_edits(browser, filename):
+    session = UploadSession(browser, filename)
+    page = session.page
+    fill_draft(page, 'initial')
+    task, route = session.submit('post')
+    edited = fill_draft(page, 'edited')
+    page.select_option('#apiUploadSourceType', '4')
+    page.select_option('#apiUploadLicenseType', '6')
+    edited[1:3] = ['4', '6']
+    assert page.is_disabled('#apiUploadBtn')  # The first POST is already on the wire.
+    route.fulfill(json=dict(ok=True, status='pending', id=3333), headers=CORS)
+    session.wait(task)
+    assert upload_fields(page) == edited and not page.text_content('#apiUploadStatus')
+    assert page.is_enabled('#apiUploadBtn') and not page.locator('.toast').count()
+    task, route = session.submit('check')
+    page.fill('#apiUploadSource', 'temporary')
+    page.fill('#apiUploadSource', 'credit-edited')
+    retry_task, retry_route = session.submit('check')
+    retry_status = page.text_content('#apiUploadStatus')
+    route.fulfill(json=dict(ok=True, exists=False), headers=CORS)
+    session.wait(task)
+    assert len(session.posts) == 1 and upload_fields(page) == edited
+    assert page.text_content('#apiUploadStatus') == retry_status and page.is_disabled('#apiUploadBtn')
+    # A failed import is not a new score. Its predecessor's valid submission must still complete.
+    page.keyboard.press('Escape')
+    drop(page, 'invalid.mid', b'bad')
+    page.wait_for_selector('.toast.t-error')
+    page.click('#publish')
+    assert upload_fields(page) == edited and page.is_disabled('#apiUploadBtn')
+    retry_route.fulfill(json=dict(ok=True, exists=False), headers=CORS)
+    session.wait(retry_task)
+    assert len(session.posts) == 2 and '9876' in page.text_content('#apiUploadStatus')
+    assert session.posts[-1][0] == dict(name=['Title-edited.cbnd'], sourceType=['4'],
+                                       licenseType=['6'], source=['credit-edited'])
+    session.close()
+    print(filename, 'in-flight draft edits and failed replacements passed (mocked)')
+
+
+def check_upload_precheck(browser, filename):
+    session = UploadSession(browser, filename)
+    page = session.page
+    draft = fill_draft(page, 'dup')
+    for status, payload, key in (
+        (409, dict(ok=False, error=dict(code='DUPLICATE_IN_REVIEW')), '0288'),
+        (409, dict(ok=False, error=dict(code='DUPLICATE_IN_LIBRARY')), '0fd0'),
+        (409, dict(ok=False, error=dict(message='DUPLICATE_IN_LIBRARY')), '0fd0'),
+        (200, dict(ok=False, error=dict(code='DUPLICATE')), 'af82'),
+        (200, dict(ok=False, code='DUPLICATE_IN_LIBRARY'), '0fd0'),
+        (409, dict(ok=False, error='DUPLICATE_IN_REVIEW'), '0288'),
+        (409, 'DUPLICATE_IN_LIBRARY', '0fd0'),
+        (200, dict(ok=True, exists=True, where='library'), '0fd0'),
+    ):
+        session.check_reply = status, payload
+        session.submit()
+        assert not session.posts, payload
+        assert page.text_content('#apiUploadStatus') == page.evaluate('key=>t(key)', key)
+        assert upload_fields(page) == draft and page.is_enabled('#apiUploadBtn')
+    assert page.locator('.toast.t-warn').count() == 1
+    session.load('retry.mid', 9)
+    assert not page.locator('.toast').count() and not page.text_content('#apiUploadStatus')
+    draft = fill_draft(page, 'retry')
+    # An unavailable precheck retains the upstream direct-upload fallback for the current draft.
+    session.check_reply = 503, dict(ok=False)
+    task, route = session.submit('post')
+    route.abort('internetdisconnected')
+    session.wait(task)
+    assert page.is_enabled('#apiUploadBtn') and upload_fields(page) == draft
+    assert page.text_content('#apiUploadStatus') and len(session.posts) == 1
+    page.clock.install()
+    session.check_reply = 200, dict(ok=True, exists=False)
+    task, route = session.submit('post')
+    page.clock.fast_forward(31000)
+    session.wait(task)
+    route.abort('timedout')  # Release Playwright's held route after the browser has timed out.
+    assert page.is_enabled('#apiUploadBtn') and upload_fields(page) == draft
+    assert page.evaluate("document.querySelector('#apiUploadStatus').textContent.includes(t('d40b'))")
+    session.submit()
+    assert len(session.posts) == 3 and '9876' in page.text_content('#apiUploadStatus')
+    session.close()
+    print(filename, 'duplicate codes, disconnect, timeout and retry passed (mocked)')
+
+
+def check_upload_body(browser, filename):
+    """Returning headers alone must neither release ownership nor cancel the timeout."""
+    session = UploadSession(browser, filename)
+    page = session.page
+    page.clock.install()
+    page.evaluate("""() => {
+        const original=window.fetch;
+        window.fetch=async(url,options)=>{
+            const response=await original(url,options);
+            if(options?.method!=='POST')return response;
+            const data=await response.arrayBuffer();
+            return new Response(new ReadableStream({
+                start(controller){
+                    window.finishBody=()=>{controller.enqueue(new Uint8Array(data));controller.close();};
+                    options.signal.addEventListener('abort',()=>controller.error(options.signal.reason));
+                }
+            }));
+        };
+    }""")
+    fill_draft(page, 'A')
+    page.click('#apiUploadBtn')
+    page.wait_for_function("typeof window.finishBody==='function'")
+    session.load('B.mid', 20)
+    draft = fill_draft(page, 'B')
+    page.evaluate('finishBody();window.finishBody=null')
+    session.wait(0)
+    assert upload_fields(page) == draft and not page.text_content('#apiUploadStatus')
+    page.click('#apiUploadBtn')
+    page.wait_for_function("typeof window.finishBody==='function'")
+    page.clock.fast_forward(31000)
+    session.wait(1)
+    assert upload_fields(page) == draft and page.is_enabled('#apiUploadBtn')
+    assert page.evaluate("document.querySelector('#apiUploadStatus').textContent.includes(t('d40b'))")
+    session.close()
+    print(filename, 'delayed response bodies and timeout passed (mocked)')
 
 
 def check_library(page):
@@ -1122,12 +1601,14 @@ def check_library(page):
     assert page.is_visible('.top-actions #openLibrary')
     page.click('#publish')
     assert page.is_visible('#uploadDialog #apiUploadBox')
+    local_draft = fill_draft(page, 'local')
     page.keyboard.press('Escape')
     page.click('#tabCode')
     page.click('#openLibrary')
     page.click('#playlistList [data-song="9"]')
     page.wait_for_selector('#songAction.error')
     assert page.evaluate("originalFileName==='upload-test' && currentFileOrigin==='local'")
+    assert upload_fields(page) == local_draft
     page.focus('#closePlaylistBtn')
     page.keyboard.press('/')
     assert page.evaluate("document.activeElement.id==='playlistSearch'")
@@ -1154,6 +1635,7 @@ def check_library(page):
     page.wait_for_function("currentFileOrigin==='online' && String(currentSongId)==='7' && isPlaying")
     assert page.is_hidden('#library') and page.is_visible('#scene')
     assert page.is_visible('#shareBtn') and page.is_hidden('#publish')
+    assert upload_fields(page) == ['', '', '', ''] and not page.text_content('#apiUploadStatus')
     page.click('#stopBtn')
     page.click('#openLibrary')
     assert page.input_value('#playlistSearch') == '#7'
@@ -1478,6 +1960,13 @@ if __name__ == '__main__':
             for file in sys.argv[1:] or ('dev.html', 'index.html'):
                 check_languages(browser, file)
                 check_upload(browser, file)
+                check_upload_drafts(browser, file)
+                check_upload_races(browser, file)
+                check_upload_edits(browser, file)
+                check_upload_precheck(browser, file)
+                check_upload_body(browser, file)
+                check_model_snapshot(browser, file, fallback=False)
+                check_model_snapshot(browser, file, fallback=True)
                 run(browser, file)
                 check_online_textures(browser, file)
                 check_touch(browser, file, fallback=False)

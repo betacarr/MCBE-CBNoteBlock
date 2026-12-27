@@ -1939,7 +1939,6 @@ function refreshLanguageUI(){
     if(typeof apiSyncSourceRow==='function')apiSyncSourceRow();
     if(typeof apiRenderQuotaCountdown==='function')apiRenderQuotaCountdown();
     if(typeof apiRefreshSortDir==='function')apiRefreshSortDir();
-    if(typeof apiSyncUploadName==='function')apiSyncUploadName();
     if(typeof drawImportCanvas==='function')drawImportCanvas();
     announcementStatus();
     const shareBtnEl=document.getElementById('shareBtn');
@@ -1995,9 +1994,10 @@ function showToast(msg,type,ttl){
     if(life>0)el._toastTimer=setTimeout(function(){removeToast(el);},life);
     return el;
 }
-function removeToast(el){
+function removeToast(el,immediate=false){
     if(!el||!el.parentNode)return;
     if(el._toastTimer){clearTimeout(el._toastTimer);el._toastTimer=null;}
+    if(immediate){el.remove();return;}
     el.classList.remove('show');
     setTimeout(function(){
         if(el.parentNode)el.parentNode.removeChild(el);
@@ -4370,12 +4370,14 @@ function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay,songId
     stopPreview();
     const local=origin!=='online';
     const pureName=String(fileName).split(/[\\/]/).pop();
+    // 对齐设置会重解析同一份 MIDI。只有成功换曲才替换投稿草稿。
+    const newFile=arrayBuffer!==currentFileArrayBuffer||origin!==currentFileOrigin||fileType!==currentFileType;
     currentSongId=local?'':songId;
     currentFileOrigin=local?'local':'online';
     currentFileArrayBuffer=arrayBuffer;
     currentFileType=fileType;
     originalFileName=stripFileExt(pureName)||'song';
-    apiLastLoadedName=local?'':pureName;
+    if(newFile)apiResetUploadDraft();
     snap.disabled=fileType!=='midi';
     currentNotes=result.notes;
     currentSongName=fileType==='cbnd'?t('7e63'):result.songName||'';
@@ -4386,39 +4388,16 @@ function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay,songId
     const custom=mode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null;
     const msPerTick=fileType==='midi'||!(result.tempo>0)?50:1000/result.tempo;
     renderResults(currentNotes,result.songLength,currentSongName,shift,mode!=='multi',msPerTick,custom);
-    apiSyncUploadName();
     apiUpdateUploadBox();
     if(autoPlay!==false&&currentNotes.length)startPreview();
     return true;
 }
 // O.4 投稿设置
-async function withUploadButtonDisabled(action){
-    const btn=document.getElementById('apiUploadBtn');
-    if(btn.disabled)return;
-    btn.disabled=true;
-    btn.setAttribute('aria-busy','true');
-    try{await action();}
-    finally{btn.disabled=false;btn.removeAttribute('aria-busy');}
-}
 function initApiPanel(){
     apiLoadConfig();
-    const btnUp=document.getElementById('apiUploadBtn');
-    if(btnUp)btnUp.addEventListener('click',()=>withUploadButtonDisabled(apiUploadCurrentSong));
-    const nameEl=document.getElementById('apiUploadName');
-    if(nameEl){
-        nameEl.addEventListener('input',function(){apiUploadNameDirty=true;});
-        apiSyncUploadName();
-    }
-    const statsEl=document.getElementById('stats');
-    if(statsEl&&typeof MutationObserver!=='undefined'){
-        new MutationObserver(function(){apiSyncUploadName();})
-            .observe(statsEl,{childList:true,subtree:true,characterData:true});
-    }
-    const stEl=document.getElementById('apiUploadSourceType');
-    if(stEl)stEl.addEventListener('change',apiSyncSourceRow);
-    document.getElementById('apiUploadBox').addEventListener('input',()=>{
-        document.querySelector('#apiUploadStatus [data-validation]')?.remove();
-    });
+    document.getElementById('apiUploadBtn').addEventListener('click',apiUploadCurrentSong);
+    document.getElementById('apiUploadSourceType').addEventListener('change',apiSyncSourceRow);
+    document.getElementById('apiUploadBox').addEventListener('input',apiEditUploadDraft);
     apiSyncSourceRow();
 }
 // P 复制弹窗
@@ -7065,17 +7044,26 @@ function apiLoadConfig(){
         localStorage.removeItem('cbnd_api_base');
     }catch(_){}
 }
-async function apiFetch(path,opts,timeoutMs){
+async function apiFetch(path,opts,timeoutMs,readResponse){
     const ms=timeoutMs||API_REQ_TIMEOUT_MS;
     const url=apiBase.replace(/\/+$/,'')+path;
     const init=Object.assign({cache:'no-store'},opts||{});
+    // 投稿需在同一超时内读完正文。其余调用仍直接取得 Response。
+    const send=()=>{
+        const response=fetch(url,init);
+        return readResponse?response.then(readResponse):response;
+    };
     const hasAbort=(typeof AbortController!=='undefined');
     if(hasAbort){
         const ctrl=new AbortController();
         init.signal=ctrl.signal;
         const timer=setTimeout(function(){try{ctrl.abort();}catch(_){}} ,ms);
         try{
-            return await fetch(url,init);
+            return await send();
+        }catch(error){
+            // 某些浏览器在中断正文流时只抛出 TypeError。
+            if(readResponse&&ctrl.signal.aborted)throw new DOMException('','TimeoutError');
+            throw error;
         }finally{
             clearTimeout(timer);
         }
@@ -7089,7 +7077,7 @@ async function apiFetch(path,opts,timeoutMs){
         },ms);
     });
     try{
-        return await Promise.race([fetch(url,init),timeoutPromise]);
+        return await Promise.race([send(),timeoutPromise]);
     }finally{
         if(timer)clearTimeout(timer);
     }
@@ -7643,19 +7631,39 @@ function initPlaylistEvents(){
         if(libraryDownload)libraryDownload.abort();
     });
 }
-let apiUploadNameDirty=false;
-let apiLastLoadedName='';
-function apiSyncUploadName(){
-    const el=document.getElementById('apiUploadName');
-    if(!el)return;
-    if(apiUploadNameDirty)return;
-    const src=String(apiLastLoadedName||originalFileName||'').trim();
-    if(!src)return;
-    let clean=stripFileExt(src);
-    if(!clean||/^\d+$/.test(clean))return;
-    el.value=clean;
-}
 // W.3 投稿与额度
+let activeUpload=null,uploadToast=null;
+async function apiReadUploadResponse(response){
+    const text=await response.text();
+    let body;
+    try{body=JSON.parse(text);}catch{body=text.trim();}
+    return {ok:response.ok,status:response.status,body};
+}
+function apiSyncUploadButton(){
+    const btn=document.getElementById('apiUploadBtn');
+    btn.disabled=!apiRightsLoaded||!!activeUpload;
+    if(btn.disabled)btn.setAttribute('aria-busy','true');
+    else btn.removeAttribute('aria-busy');
+}
+function apiClearUploadFeedback(){
+    document.getElementById('apiUploadStatus').textContent='';
+    removeToast(uploadToast,true);
+    uploadToast=null;
+}
+function apiEditUploadDraft(){
+    // 编辑使旧预检失效。已发出的 POST 仍占用本曲的按钮，但不能回填编辑后的表单。
+    if(activeUpload?.posted)activeUpload.edited=true;
+    else activeUpload=null;
+    apiClearUploadFeedback();
+    apiSyncUploadButton();
+}
+function apiResetUploadDraft(){
+    activeUpload=null;
+    document.getElementById('apiUploadName').value=currentFileOrigin==='local'?originalFileName:'';
+    apiResetRights();
+    apiClearUploadFeedback();
+    apiSyncUploadButton();
+}
 function apiUpdateUploadBox(){
     const box=document.getElementById('apiUploadBox');
     if(!box)return;
@@ -7664,7 +7672,7 @@ function apiUpdateUploadBox(){
     if(studio)studio.publish();
     if(show){
         apiStartQuotaCountdown();
-        if(!apiRightsLoaded)withUploadButtonDisabled(apiLoadRights);
+        if(!apiRightsRequest)apiRightsRequest=apiLoadRights();
     }else{
         apiStopQuotaCountdown();
     }
@@ -7709,7 +7717,7 @@ function apiBuildCBNDBytes(){
 // W.4.0 来源属性 / 许可协议
 const RIGHTS_FALLBACK={sourceMaxLen:200,sourceRequiredFor:[2,4]};
 let apiRights={sourceMaxLen:RIGHTS_FALLBACK.sourceMaxLen,sourceRequiredFor:RIGHTS_FALLBACK.sourceRequiredFor.slice()};
-let apiRightsLoaded=false;
+let apiRightsLoaded=false,apiRightsRequest=null;
 function apiRightsRequired(typeVal){
     return apiRights.sourceRequiredFor.indexOf(Number(typeVal))>=0;
 }
@@ -7732,9 +7740,9 @@ function apiSyncSourceRow(){
 }
 async function apiLoadRights(){
     try{
-        const r=await apiFetch('/api/upload/quota',null,API_REQ_TIMEOUT_MS*2);
+        const r=await apiFetch('/api/upload/quota',null,API_REQ_TIMEOUT_MS*2,apiReadUploadResponse);
         if(!r.ok)return;
-        const j=await r.json();
+        const j=r.body;
         const rights=j&&j.ok&&j.data&&j.data.rights;
         if(!rights)return;
         const maxLen=Number(rights.sourceMaxLen);
@@ -7746,6 +7754,7 @@ async function apiLoadRights(){
     }finally{
         apiRightsLoaded=true;
         apiSyncSourceRow();
+        apiSyncUploadButton();
     }
 }
 function apiRightsError(msg){
@@ -7841,11 +7850,31 @@ function apiSha256HexFallback(bytes){
     }
     return H.map(x=>x.toString(16).padStart(8,'0')).join('');
 }
+function apiDuplicateMessage(data){
+    // 同一预检结论既可能是 exists，也可能是 HTTP 409 或业务错误中的明确重复码。
+    const error=data?.error;
+    const code=[error?.code,error?.message,error,data?.code,data?.message,data].find(
+        value=>value==='DUPLICATE_IN_REVIEW'||value==='DUPLICATE_IN_LIBRARY'||value==='DUPLICATE');
+    if(code)return API_ERR_TEXT[code];
+    if(!data?.exists)return '';
+    return data.where==='review'?t('0288'):t('0fd0');
+}
 async function apiUploadCurrentSong(){
+    if(activeUpload||!apiRightsLoaded||currentFileOrigin!=='local'||!apiOnline)return;
+    // 最近曲谱可复用同一个缓冲区，必须同时核对曲谱和本次请求。
+    const request={file:currentFileArrayBuffer,posted:false,edited:false};
+    const current=()=>activeUpload===request&&request.file===currentFileArrayBuffer&&!request.edited;
+    activeUpload=request;
+    apiClearUploadFeedback();
+    apiSyncUploadButton();
     const statusEl=document.getElementById('apiUploadStatus');
     const setStatus=(html)=>{if(statusEl)statusEl.innerHTML=html;};
     try{
         if(!currentNotes||currentNotes.length===0){throw new Error(t("4704"));}
+        const rights=apiReadRights();
+        const typedName=document.getElementById('apiUploadName').value.trim();
+        // 文件名在载入时已经去掉扩展名，保留名称中的其他点号。
+        const songName=(typedName&&typedName!==originalFileName?stripFileExt(typedName):originalFileName)||'upload';
         setStatus('<span style="color:var(--text-muted);">'+t("6b7b")+'</span>');
         let binary;
         try{
@@ -7857,35 +7886,23 @@ async function apiUploadCurrentSong(){
         if(binary.length>maxBytes){
             throw new Error(t("d7f1",{kb:Math.round(binary.length/1024)}));
         }
-        const nameInput=document.getElementById('apiUploadName');
-        const typedName=nameInput?String(nameInput.value||'').trim():'';
-        const rawName=typedName
-            || String(originalFileName||'').trim()
-            || String(currentSongName||'').trim()
-            || 'upload';
-        const songName=stripFileExt(rawName)||'upload';
-        const rights=apiReadRights();
         // W.5 上传前预检：本地算 sha256 先问服务端
         setStatus('<span style="color:var(--text-muted);">'+t("3324")+'</span>');
-        let digest=null;
+        let digest=null,check=null;
         try{
             digest=await apiSha256Hex(binary);
-            const qr=await apiFetch('/api/upload/check?sha256='+digest,null,8000);
-            if(qr.ok){
-                const qj=await qr.json();
-                if(qj&&qj.ok&&qj.exists){
-                    const dupMsg = qj.where === 'review'
-                        ? t("0288")
-                        : (API_ERR_TEXT[qj.message] || t("0fd0"));
-                    setStatus('<span style="color:var(--text-warning,#e0a80d);">'
-                        +escapeHtml(dupMsg)
-                        +'</span>');
-                    showToast(dupMsg,'warn');
-                    return;
-                }
-            }
+            if(!current())return;
+            const qr=await apiFetch('/api/upload/check?sha256='+digest,null,API_REQ_TIMEOUT_MS,apiReadUploadResponse);
+            check=qr.body;
         }catch(_e){
             digest=null;
+        }
+        if(!current())return;
+        const duplicate=apiDuplicateMessage(check);
+        if(duplicate){
+            setStatus('<span style="color:var(--text-warning,#e0a80d);">'+escapeHtml(duplicate)+'</span>');
+            uploadToast=showToast(duplicate,'warn');
+            return;
         }
         setStatus('<span style="color:var(--text-muted);">'+t("24c3",{kb:Math.round(binary.length/1024)})+'</span>');
         let r;
@@ -7896,17 +7913,18 @@ async function apiUploadCurrentSong(){
                 +'&sourceType='+rights.sourceType
                 +'&licenseType='+rights.licenseType;
             if(rights.source)upUrl+='&source='+encodeURIComponent(rights.source);
+            request.posted=true;
             r=await apiFetch(upUrl,{
                 method:'POST',
                 headers:upHeaders,
                 body:binary
-            },30000);
+            },30000,apiReadUploadResponse);
         }catch(e){
-            const m=(e&&e.name==='AbortError')?t("d40b"):String((e&&e.message)||e);
+            const m=(e?.name==='AbortError'||e?.name==='TimeoutError')?t("d40b"):String((e&&e.message)||e);
             throw new Error(t("1ea3")+m);
         }
-        let j=null;
-        try{j=await r.json();}catch(_){}
+        if(!current())return;
+        const j=r.body;
         if(!r.ok||!j||j.ok!==true){
             throw new Error(apiErrDescribe(j&&j.error,r.status));
         }
@@ -7917,28 +7935,34 @@ async function apiUploadCurrentSong(){
                 (j.quota?escapeHtml(t("7188",{remaining:j.quota.remaining,max:j.quota.maxPerHour})):'')+
                 '<br><span style="color:var(--text-muted);font-size:.9em;">'+
                 escapeHtml(t("ba38",{id:j.id||'-'}))+'</span></span>');
-            showToast(t("82c9",{name:songName2}),'ok');
+            uploadToast=showToast(t("82c9",{name:songName2}),'ok');
             apiResetRights();
         }else{
             setStatus('<span style="color:var(--text-success);">'+escapeHtml(t("ff50",{name:songName2}))+
                 (j.quota?escapeHtml(t("7188",{remaining:j.quota.remaining,max:j.quota.maxPerHour})):'')+'</span>');
-            showToast(t("ff50",{name:songName2}),'ok');
+            uploadToast=showToast(t("ff50",{name:songName2}),'ok');
             apiResetRights();
             try{
                 await apiRenderPage(1);
             }catch(_){}
         }
     }catch(e){
+        if(!current())return;
         const raw=String((e&&e.message)||e);
         const dead=isApiUnreachable(e);
         if(e&&e.rights){
-            setStatus('<span class="error" data-validation>'+escapeHtml(raw)+'</span>');
+            setStatus('<span class="error">'+escapeHtml(raw)+'</span>');
             statusEl?.scrollIntoView({block:'nearest'});
             return;
         }
         const shown=t("e9f8",{reason:raw});
         setStatus('<span style="color:var(--text-error);">'+escapeHtml(shown)+'</span>');
-        showToast(dead?t("badc"):shown,'error');
+        uploadToast=showToast(dead?t("badc"):shown,'error');
+    }finally{
+        if(activeUpload===request){
+            activeUpload=null;
+            apiSyncUploadButton();
+        }
     }
 }
 
@@ -7985,11 +8009,12 @@ function sampleCircuit(){
     return buildRedstoneLayout(probes,{...getRedstoneOptions(),msPerTick:50});
 }
 function previewCommandLayout(world){
-    const count=currentNotes.length?lastChainCmds.length:38;
-    const grid=commandGrid(count,world?16:8);
+    const commands=currentNotes.length?lastChainCmds:null;
+    const grid=commandGrid(commands?.length??38,world?16:8);
+    // 每次生成都会创建新的 Tick 数组。模型只引用这一版的数组，不保留指令文本。
     const blocks=Array.from({length:grid.total},(_,i)=>({
         ...grid.posOf(i),facing:grid.facingAt(i),t:i===0?'impulse':i===1?'repeat':'chain',
-        index:i-2
+        index:i-2,ticks:commands?.[i-2]?.ticks
     }));
     return {blocks,size:grid.size};
 }
@@ -8076,7 +8101,7 @@ function sceneGeometry(layout,maxY,supports,separation=0){
             }
         }else if(type==='impulse'||type==='repeat'||type==='chain'){
             cube(1,1,1,blockPalette[type],surface.command,0,0,0,commandFacingId(b.facing));
-            if(b.index>=0)for(const tick of lastChainCmds[b.index]?.ticks||[])atTick(tick,index);
+            if(b.ticks)for(const tick of b.ticks)atTick(tick,index);
         }else if(type==='instrument')cube(1,1,1,instrumentColors[b.ins]);
         else if(type==='sign'){
             if(b.wallFacing)cube(.09,.53,.94,blockPalette.sign,surface.sign,-.445,.27);
@@ -8979,6 +9004,7 @@ function createStructureView(isStale,materials){
         hideTip();request();
     }
     function setLayout(next,key,force){
+        clearTimeout(hitTimer);
         const size=next?.size.join('x')||'';
         const reset=force||size!==prevSize||key!==mode;
         layout=next;mode=key;prevSize=size;
@@ -9005,7 +9031,8 @@ function createStructureView(isStale,materials){
     }
     function rebuild(){
         hideTip();
-        target=null;active=new Set();lastTick=null;
+        clearTimeout(noteTimer);
+        target=null;frame=null;active=new Set();lastTick=null;
         const max=el('sliceHeight').hidden?el('sliceLayer').value:el('sliceHeight').value||'all';
         const g=layout?sceneGeometry(layout,max==='all'?Infinity:Number(max),el('showSupports').checked,el('explode').valueAsNumber):empty;
         geo=g.boxes.length?g:empty;
@@ -9073,7 +9100,10 @@ function createStructureView(isStale,materials){
             if(Math.abs(x-cam.panX)+Math.abs(y-cam.panY)>.8)request();
             else target=null;
         }
+        const firstFrame=!frame;
         frame=cameraFrame(cam,geo,width,height,rect);
+        // 新几何的坐标投影就绪后，再将跟随目标移到这一版的发声方块。
+        if(firstFrame&&follow.checked)focusCurrent();
         const ground=el('groundToggle').checked;
         render(frame,geo,active,el('softLight').checked,el('gridToggle').checked,ground,materials.forView(geo.blocks,ground));
         drawAxis();
@@ -9116,10 +9146,12 @@ function createStructureView(isStale,materials){
         lastTick=null;
         if(active.size){active=new Set();request();}
     }
+    function focusCurrent(){
+        focusPlaying(geo.ticks.get(previewCurrentTick)||geo.ticks.values().next().value);
+    }
     follow.addEventListener('change',()=>{
-        if(!follow.checked){setCamera(false);return;}
-        const t=geo.ticks.get(previewCurrentTick)||geo.ticks.values().next().value;
-        focusPlaying(t);
+        if(follow.checked)focusCurrent();
+        else setCamera(false);
     });
     function zoom(factor,x=frame?.rect.x,y=frame?.rect.y){
         if(!frame||!cam.fit)return;
@@ -9169,7 +9201,7 @@ function createStructureView(isStale,materials){
     function blockTick(b){
         if(!currentNotes.length||!b)return;
         if(b.t==='noteblock')return b.tick;
-        const ticks=lastChainCmds[b.index]?.ticks;
+        const ticks=b.ticks;
         if(ticks?.length)return ticks.find(tick=>tick>=previewCurrentTick)??ticks[0];
     }
     function inspect(p){
@@ -9470,7 +9502,8 @@ function initStudio(){
             el('structureFormat').value='structure';
         }
         sample=!hasScore();
-        refresh(true,'modelView');
+        if(stale&&view==='modelView'&&hasScore())drawStructure(false);
+        else refresh(true,'modelView');
         if(mobile.matches)collapse(true);
     }
     el('generate').onclick=el('refreshModel').onclick=generate;
