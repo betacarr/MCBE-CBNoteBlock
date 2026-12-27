@@ -127,6 +127,38 @@ for (const file of ['dev.html','index.html']) {
         }
     });
 
+    if (!baseline) check('本地与曲库缓冲区共用解析路径，MIDI 重置作者和循环', async page => {
+        await upload(page,nbs,'pulse.nbs');
+        const state = () => page.evaluate(() => ({
+            title:currentSongName,author:currentSongAuthor,loop:currentLoop,
+            length:previewSongLength,ms:previewTimePerTick,snap:!document.getElementById('enableSnap').disabled,
+            commands:lastChainCmds.map(c => c.cmd)
+        }));
+        const local = await state();
+        assert.equal(local.title,'Pulse');
+        assert.equal(local.author,'测');
+        assert.deepEqual(local.loop,loop);
+        assert.equal(local.ms,80);
+        assert.equal(local.snap,false);
+        await page.evaluate(() => loadAndParseBuffer(currentFileArrayBuffer,'nbs','pulse.nbs','online',false));
+        assert.deepEqual(await state(),local);
+        await page.evaluate(data => loadAndParseBuffer(Uint8Array.from(data).buffer,'cbnd','pulse.cbnd','online',false),[...cbnd]);
+        const imported = await state();
+        assert.deepEqual(imported.commands,local.commands);
+        assert.equal(imported.ms,50);
+        assert.equal(imported.title,'CBND import');
+        await page.evaluate(data => handleFile(Uint8Array.from(data).buffer,'midi'),[...pulses(4)]);
+        const midi = await state();
+        assert.equal(midi.snap,true);
+        assert.equal(midi.loop,null);
+        assert.equal(midi.author,'');
+        assert.equal(midi.title,'MIDI import');
+        assert.equal(midi.length,26);
+        await page.uncheck('#enableSnap');
+        assert.deepEqual(await state(),midi);
+        assert.equal(await page.evaluate(() => isPlaying),false);
+    });
+
     if (!baseline) for (const platform of ['bedrock','java']) {
         check('CBND · ' + platform + ' 预览下下载、投稿前重复编码与循环标记', async page => {
             await page.check('[name=targetPlatform][value=' + platform + ']');

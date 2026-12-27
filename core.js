@@ -1,6 +1,412 @@
 'use strict';
 
 // 计算层只读参数。开发页直接加载这个脚本，发布页由 npm run build 内联。
+class ScoreError extends Error{
+    constructor(code,message){
+        super(message);
+        this.code=code;
+    }
+}
+
+// 统一导入结果。MIDI 的 tempo 用于对齐，播放仍按游戏的 50 ms/tick。
+function parseScore(arrayBuffer,fileType,{enableSnap=true}={}){
+    let score;
+    switch(fileType){
+        case 'midi': score=parseMIDI(arrayBuffer,enableSnap);break;
+        case 'nbs': score=parseNBS(arrayBuffer);break;
+        case 'cbnd': score=parseCBND(arrayBuffer);break;
+        default: throw new ScoreError('FILE_TYPE','Unknown file type');
+    }
+    return {
+        ...score,
+        songName:score.songName||'',
+        songAuthor:score.songAuthor||'',
+        timePerTick:fileType==='midi'||!(score.tempo>0)?50:1000/score.tempo,
+        loop:score.loop?.enabled?{...score.loop,songLength:score.songLength}:null
+    };
+}
+
+// B MIDI 解析器
+// B.1 MIDI 二进制解析
+class midiParser{
+    static parse(buffer){
+        const u8=new Uint8Array(buffer);
+        const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+        if(u8[0]!==0x4D||u8[1]!==0x54||u8[2]!==0x68||u8[3]!==0x64)throw new Error('Missing MThd');
+        const trackCount=dv.getUint16(10,false);
+        const timeDivision=dv.getUint16(12,false);
+        let tracks=[];
+        let tempoEvents=[];
+        let offset=14;
+        for(let t=0;t<trackCount;t++){
+            if(u8[offset]!==0x4D||u8[offset+1]!==0x54||u8[offset+2]!==0x72||u8[offset+3]!==0x6B)throw new Error(`MTrk missing at track ${t}`);
+            const trackLen=dv.getUint32(offset+4,false);
+            const start=offset+8;
+            const end=start+trackLen;
+            let ptr=start;
+            let events=[];
+            let absTick=0;
+            let runningStatus=null;
+            while(ptr<end){
+                let delta=0,shift=0,b;
+                do{b=u8[ptr++];delta=(delta<<7)|(b&0x7F);shift+=7;}while(b&0x80);
+                absTick+=delta;
+                if(ptr>=end)break;
+                let status=u8[ptr];
+                if(status<0x80){
+                    if(runningStatus===null)throw new Error('Running status without previous');
+                    status=runningStatus;
+                }else{ptr++;runningStatus=status;}
+                if(status===0xFF){
+                    const metaType=u8[ptr++];
+                    const len=this._readVarInt(u8,ptr);
+                    ptr+=len.len;
+                    ptr+=len.value;
+                    if(metaType===0x51){
+                        const dataPtr=ptr-len.value;
+                        let tempo=0;
+                        for(let i=0;i<3;i++)tempo=(tempo<<8)|u8[dataPtr+i];
+                        tempoEvents.push({tick:absTick,tempo});
+                    }
+                    continue;
+                }
+                if(status===0xF0||status===0xF7){
+                    const len=this._readVarInt(u8,ptr);
+                    ptr+=len.len+len.value;
+                    continue;
+                }
+                if(status>=0x80&&status<0xF0){
+                    const type=status>>4;
+                    const channel=status&0x0F;
+                    if(type===0x8||type===0x9){
+                        const note=u8[ptr++];
+                        const vel=u8[ptr++];
+                        if(type===0x9&&vel>0)events.push({tick:absTick,type:'noteOn',noteNumber:note,velocity:vel,channel});
+                        else events.push({tick:absTick,type:'noteOff',noteNumber:note,velocity:vel,channel});
+                    }else if(type===0xC){
+                        const program=u8[ptr++];
+                        events.push({tick:absTick,type:'programChange',channel:channel,program:program});
+                    }else if(type===0xA)ptr+=2;
+                    else if(type===0xB)ptr+=2;
+                    else if(type===0xD)ptr+=1;
+                    else if(type===0xE)ptr+=2;
+                }else ptr++;
+            }
+            tracks.push(events);
+            offset=end;
+        }
+        tempoEvents.sort((a,b)=>a.tick-b.tick);
+        return{trackCount,timeDivision,tracks,tempoEvents};
+    }
+    static _readVarInt(u8,offset){
+        let val=0,len=0,b;
+        do{b=u8[offset+len];val=(val<<7)|(b&0x7F);len++;}while(b&0x80);
+        return{value:val,len};
+    }
+}
+function makeTickToSeconds(division,tempoEvents){
+    const segTicks=[0],segTimes=[0],segTempos=[500000];
+    let acc=0;
+    for(const te of tempoEvents){
+        const last=segTicks[segTicks.length-1];
+        acc+=(te.tick-last)*(segTempos[segTempos.length-1]/1000000/division);
+        segTicks.push(te.tick);
+        segTimes.push(acc);
+        segTempos.push(te.tempo);
+    }
+    return function(tick){
+        let lo=0,hi=segTicks.length-1;
+        while(lo<hi){
+            const mid=(lo+hi+1)>>1;
+            if(segTicks[mid]<=tick)lo=mid;else hi=mid-1;
+        }
+        return segTimes[lo]+(tick-segTicks[lo])*(segTempos[lo]/1000000/division);
+    };
+}
+// B.2 计算最佳 tempo
+function computeBestTempo(secondsArray){
+    if(!secondsArray||secondsArray.length===0)return 20;
+    var minTempo=15,maxTempo=25,step=0.05;
+    var bestTempo=20,bestError=Infinity;
+    for(var v=minTempo;v<=maxTempo;v+=step){
+        var error=0;
+        for(var i=0;i<secondsArray.length;i++){
+            var tick=secondsArray[i]*v;
+            var rounded=Math.round(tick);
+            var diff=tick-rounded;
+            error+=diff*diff;
+        }
+        if(error<bestError){bestError=error;bestTempo=v;}
+    }
+    return bestTempo;
+}
+// B.5 MIDI 解析并提取音符
+function parseMIDI(arrayBuffer,enableSnap){
+    var parsed=midiParser.parse(arrayBuffer);
+    var timeDivision=parsed.timeDivision;
+    var tempoEvents=parsed.tempoEvents;
+    var tracks=parsed.tracks;
+    var allNotes=[];
+    var allEvents=[];
+    var tickToSec=makeTickToSeconds(timeDivision,tempoEvents);
+    for(var ti=0;ti<tracks.length;ti++){
+        var track=tracks[ti];
+        for(var e=0;e<track.length;e++)allEvents.push(track[e]);
+    }
+    allEvents.sort(function(a,b){if(a.tick===b.tick)return 0;return a.tick-b.tick;});
+    var activeNotes=new Map();
+    var channelInstruments=new Array(16).fill(0);
+    var noteStartSeconds=[];
+    function closeNote(key){
+        var noteOn=activeNotes.get(key);
+        if(!noteOn)return;
+        var startSec=tickToSec(noteOn.tick);
+        var instrument;
+        if(noteOn.channel===9)instrument=DRUM_TO_MINECRAFT[noteOn.noteNumber]||4;
+        else instrument=GM_TO_MINECRAFT[noteOn.instrument]||0;
+        var noteKey=noteOn.noteNumber-12;
+        if(noteOn.channel===9){
+            var pitchOffset=DRUM_PITCH_OFFSET[noteOn.noteNumber]||0;
+            noteKey+=pitchOffset;
+        }else{
+            var octaveOffset=GM_OCTAVE_OFFSET[noteOn.instrument]||0;
+            noteKey+=octaveOffset;
+        }
+        allNotes.push({tick:0,key:noteKey,velocity:noteOn.velocity,instrument:instrument,channel:noteOn.channel,sec:startSec});
+        noteStartSeconds.push(startSec);
+        activeNotes.delete(key);
+    }
+    for(var idx=0;idx<allEvents.length;idx++){
+        var event=allEvents[idx];
+        if(event.type==='programChange'){channelInstruments[event.channel]=event.program;continue;}
+        if(event.type==='noteOn'){
+            var key=event.channel+'_'+event.noteNumber;
+            if(activeNotes.has(key))closeNote(key);
+            activeNotes.set(key,{tick:event.tick,velocity:event.velocity,channel:event.channel,noteNumber:event.noteNumber,instrument:channelInstruments[event.channel]});
+        }else if(event.type==='noteOff'){
+            var key2=event.channel+'_'+event.noteNumber;
+            closeNote(key2);
+        }
+    }
+    for(var key3 of activeNotes.keys())closeNote(key3);
+    var bestTempo=20;
+    if(enableSnap!==false)bestTempo=computeBestTempo(noteStartSeconds);
+    for(var n=0;n<allNotes.length;n++)allNotes[n].tick=Math.round(allNotes[n].sec*bestTempo);
+    allNotes.sort(function(a,b){if(a.tick===b.tick)return 0;return a.tick-b.tick;});
+    var maxTick=0;
+    if(allNotes.length>0)maxTick=allNotes[allNotes.length-1].tick+20;
+    for(var nn=0;nn<allNotes.length;nn++){
+        if(allNotes[nn].channel===9){
+            var k=allNotes[nn].key;
+            while(k<42)k+=12;
+            while(k>65)k-=12;
+            allNotes[nn].key=k;
+        }
+    }
+    return{notes:allNotes,songLength:maxTick,songName:'',tempo:bestTempo};
+}
+// C NBS 解析器
+// C.1 NBS 文件解析
+function parseNBS(arrayBuffer){
+    class BufferWrapper{
+        buffer;viewer;nextByte=0;
+        constructor(e){this.buffer=e;this.viewer=new DataView(e);}
+    }
+    class BufferReader extends BufferWrapper{
+        readByte(){let e=this.viewer.getInt8(this.nextByte);this.nextByte+=1;return e;}
+        readUnsignedByte(){let e=this.viewer.getUint8(this.nextByte);this.nextByte+=1;return e;}
+        readShort(){let e=this.viewer.getInt16(this.nextByte,true);this.nextByte+=2;return e;}
+        readInt(){let e=this.viewer.getInt32(this.nextByte,true);this.nextByte+=4;return e;}
+        readString(){const len=this.readInt();const bytes=new Uint8Array(this.buffer,this.nextByte,len);this.nextByte+=len;return new TextDecoder('utf-8').decode(bytes);}
+    }
+    const builtInBuilder={
+        0:{name:"Harp"},1:{name:"Double Bass"},2:{name:"Bass Drum"},3:{name:"Snare Drum"},4:{name:"Click"},5:{name:"Guitar"},6:{name:"Flute"},7:{name:"Bell"},8:{name:"Chime"},9:{name:"Xylophone"},10:{name:"Iron Xylophone"},11:{name:"Cow Bell"},12:{name:"Didgeridoo"},13:{name:"Bit"},14:{name:"Banjo"},15:{name:"Pling"},16:{name:"Trumpet"},17:{name:"Exposed Trumpet"},18:{name:"Weathered Trumpet"},19:{name:"Oxidized Trumpet"}
+    };
+    const defaultInstrumentOptions={name:"",soundFile:"",key:45,pressKey:false};
+    class Instrument{
+        name;soundFile;key;pressKey;
+        constructor(e=defaultInstrumentOptions){
+            let t={...defaultInstrumentOptions,...e};
+            this.name=t.name??"";
+            this.soundFile=t.soundFile??"";
+            this.pressKey=t.pressKey??false;
+            this.key=t.key??45;
+        }
+    }
+    const builtInInstruments=Object.fromEntries(Object.entries(builtInBuilder).map(([e,t])=>{let r=new Instrument(t);if(t.name==="Harp")r.pressKey=true;return[e,r];}));
+    class SongInstruments{
+        all={...builtInInstruments};
+        firstCustomIndex=+(Object.keys(builtInInstruments).at(-1)??0)+1;
+        set(e,t){this.all[e]=t;return t;}
+        *[Symbol.iterator](){for(let[e,t]of Object.entries(this.all))yield[+e,t];}
+    }
+    const defaultNoteOptions={key:45,velocity:100,panning:0,pitch:0};
+    class Note{
+        instrument=0;key;velocity;panning;pitch;
+        constructor(e,t=defaultNoteOptions){
+            let r={...defaultNoteOptions,...t};
+            this.instrument=e;
+            this.key=r.key;
+            this.velocity=r.velocity;
+            this.panning=r.panning;
+            this.pitch=r.pitch;
+        }
+    }
+    class LayerNotes{
+        all={};
+        getTicks(){return Object.keys(this.all).map(e=>+e);}
+        set(e,t){this.all[e]=t;return t;}
+        add(e,t){return this.set(e,t);}
+        create(e,t,r=defaultNoteOptions){return this.add(e,new Note(t,r));}
+        *[Symbol.iterator](){for(let[e,t]of Object.entries(this.all))yield[+e,t];}
+    }
+    const defaultLayerOptions={name:undefined,isLocked:false,isSolo:false,volume:100,stereo:0};
+    class Layer{
+        notes=new LayerNotes();name;isLocked;isSolo;volume;stereo;
+        constructor(e=defaultLayerOptions){
+            let t={...defaultLayerOptions,...e};
+            this.name=t.name;
+            this.isLocked=t.isLocked;
+            this.isSolo=t.isSolo;
+            this.volume=t.volume;
+            this.stereo=t.stereo;
+        }
+    }
+    class SongLayers{
+        all=[];
+        create(){let e=new Layer();this.all[this.all.length]=e;return e;}
+        *[Symbol.iterator](){for(let e of this.all)yield e;}
+    }
+    class Song{
+        #tempo=10;
+        version=6;name;author;originalAuthor;description;importName;
+        loop={enabled:false,startTick:0,totalLoops:0};
+        autoSave={enabled:false,interval:10};
+        minutesSpent=0;leftClicks=0;rightClicks=0;blocksAdded=0;blocksRemoved=0;timeSignature=4;
+        getTempo(){return this.#tempo;}
+        setTempo(e){this.#tempo=e;}
+        instruments=new SongInstruments();
+        layers=new SongLayers();
+    }
+    function fromArrayBuffer(arrayBuffer){
+        const song=new Song();
+        const reader=new BufferReader(arrayBuffer);
+        let initialLength=reader.readShort();
+        if(initialLength===0){
+            song.version=reader.readByte();
+            reader.readByte();
+            if(song.version>=3)initialLength=reader.readShort();
+        }else song.version=1;
+        if(song.version>6)throw new Error("This library does not support Note Block Songs created with versions greater than 6.");
+        const layerCount=reader.readShort();
+        song.name=reader.readString()||undefined;
+        song.author=reader.readString()||undefined;
+        song.originalAuthor=reader.readString()||undefined;
+        song.description=reader.readString()||undefined;
+        song.setTempo(reader.readShort()/100);
+        song.autoSave.enabled=!!reader.readByte();
+        song.autoSave.interval=reader.readByte();
+        song.timeSignature=reader.readByte();
+        song.minutesSpent=reader.readInt();
+        song.leftClicks=reader.readInt();
+        song.rightClicks=reader.readInt();
+        song.blocksAdded=reader.readInt();
+        song.blocksRemoved=reader.readInt();
+        song.importName=reader.readString()||undefined;
+        if(song.version>=4){
+            song.loop.enabled=!!reader.readByte();
+            song.loop.totalLoops=reader.readByte();
+            song.loop.startTick=reader.readShort();
+        }
+        const rawNotes=[];
+        let tick=-1;
+        for(;;){
+            const jump=reader.readShort();
+            if(jump===0)break;
+            tick+=jump;
+            let layer=-1;
+            for(;;){
+                const layerJump=reader.readShort();
+                if(layerJump===0)break;
+                layer+=layerJump;
+                const instrument=reader.readByte();
+                const key=reader.readByte();
+                let velocity=100,panning=0,pitch=0;
+                if(song.version>=4){
+                    velocity=reader.readByte();
+                    panning=reader.readUnsignedByte()-100;
+                    pitch=reader.readShort();
+                }
+                rawNotes.push({instrument,key:key+9,velocity,panning,pitch,layer,tick});
+            }
+        }
+        if(song.version>0){
+            for(let i=0;i<layerCount;i++){
+                const layer=song.layers.create();
+                const name=reader.readString();
+                layer.name=name||undefined;
+                if(song.version>=4){
+                    const flags=reader.readByte();
+                    if(flags===1)layer.isLocked=true;
+                    if(flags===2)layer.isSolo=true;
+                }
+                layer.volume=reader.readByte();
+                if(song.version>=2)layer.stereo=reader.readUnsignedByte()-100;
+            }
+        }
+        const customInstrumentCount=reader.readByte();
+        for(let i=0;i<customInstrumentCount;i++){
+            const name=reader.readString();
+            const soundFile=reader.readString();
+            const key=reader.readByte();
+            const pressKey=!!reader.readByte();
+            song.instruments.set(song.instruments.firstCustomIndex+i,new Instrument({name:name||undefined,soundFile,key,pressKey}));
+        }
+        for(const noteData of rawNotes){
+            let layer=song.layers.all[noteData.layer];
+            if(!layer){
+                while(song.layers.all.length<=noteData.layer)song.layers.create();
+                layer=song.layers.all[noteData.layer];
+            }
+            layer.notes.create(noteData.tick,noteData.instrument,{key:noteData.key,velocity:noteData.velocity,panning:noteData.panning,pitch:noteData.pitch});
+        }
+        return song;
+    }
+    try{
+        const song=fromArrayBuffer(arrayBuffer);
+        const notes=[];
+        for(const layer of song.layers){
+            for(const[tick,note]of layer.notes){
+                if(note.key>=9&&note.key<=96){
+                    notes.push({tick:tick,layer:0,instrument:note.instrument,key:note.key,velocity:note.velocity,panning:note.panning||0,pitch:note.pitch||0});
+                }
+            }
+        }
+        let songLength=0;
+        for(const layer of song.layers){
+            let maxTick=0;
+            for(const t of layer.notes.getTicks()){if(t>maxTick)maxTick=t;}
+            if(maxTick>songLength)songLength=maxTick;
+        }
+        if(notes.length===0)return{notes:[],songLength:0,tempo:10,songName:"",songAuthor:"",version:0,loop:{enabled:false,startTick:0,totalLoops:0}};
+        return{notes,songLength:songLength+1,tempo:song.getTempo(),timePerTick:20/song.getTempo()*50,songName:song.name||"",songAuthor:song.author||"",version:song.version,loop:{enabled:!!song.loop.enabled,startTick:song.loop.startTick|0,totalLoops:song.loop.totalLoops|0}};
+    }catch(e){
+        throw new ScoreError('NBS_PARSE',e.message);
+    }
+}
+// D 乐器映射常量
+// D.1 GM 到 MC 映射
+const GM_TO_MINECRAFT=[0,15,15,15,0,0,5,14,7,7,7,10,10,9,7,5,6,10,6,6,6,6,6,6,5,5,0,5,1,12,12,5,1,1,1,1,5,5,1,15,6,6,6,6,6,1,0,3,6,6,6,6,6,6,6,3,6,6,6,12,6,12,12,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,13,6,6,6,5,6,6,1,7,6,6,6,6,6,6,8,8,6,8,5,15,6,6,5,14,14,14,5,10,6,6,6,8,11,10,9,2,3,3,8,4,6,8,6,7,2,3,3];
+const GM_OCTAVE_OFFSET=[0,0,0,0,0,0,12,0,-24,-24,-24,0,0,-24,-24,12,-12,0,-12,-12,-12,-12,-12,-12,12,12,0,12,24,24,24,36,24,24,24,24,12,12,24,0,-12,-12,-12,-12,-12,24,0,0,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,24,-12,24,24,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,0,-12,-12,-12,12,-12,-12,24,-24,-12,-12,-12,-12,-12,-12,-24,-24,-12,-24,12,0,-12,-12,12,0,0,0,12,0,-12,-12,-12,-24,-12,0,-24,0,0,0,-24,12,-12,-24,12,24,0,0,0];
+const DRUM_TO_MINECRAFT={24:13,25:3,26:4,27:3,28:3,29:4,30:4,31:4,32:4,33:4,34:8,35:2,36:2,37:4,38:3,39:4,40:3,41:2,42:3,43:2,44:3,45:2,46:3,47:2,48:2,49:3,50:2,51:3,52:3,53:3,54:4,55:3,56:11,57:3,58:4,59:3,60:4,61:4,62:4,63:2,64:2,65:3,66:3,67:9,68:9,69:4,70:4,71:6,72:6,73:4,74:4,75:4,76:4,77:4,78:12,79:12,80:4,81:8,82:3,83:8,84:8,85:4,86:2,87:2};
+const DRUM_PITCH_OFFSET={24:39,25:8,26:25,27:18,28:27,29:16,30:13,31:9,32:6,33:2,34:17,35:10,36:6,37:6,38:8,39:6,40:4,41:6,42:22,43:13,44:22,45:15,46:18,47:20,48:23,49:17,50:23,51:24,52:8,53:13,54:18,55:18,56:5,57:13,58:2,59:13,60:9,61:2,62:8,63:22,64:15,65:13,66:8,67:12,68:5,69:20,70:23,71:34,72:33,73:17,74:11,75:18,76:10,77:5,78:25,79:26,80:16,81:19,82:22,83:6,84:15,85:21,86:14,87:7};
+const INSTRUMENT_SOUND_MAP={0:"harp",1:"bass",2:"bd",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"};
+const PERCUSSION_INSTRUMENTS=[2,3,4];
+const JAVA_SOUND_MAP={0:"harp",1:"bass",2:"basedrum",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"};
+const JAVA_KEY_MIN=42;
+const JAVA_KEY_MAX=66;
+function getSoundFileName(instrumentId,harpOnly){return(harpOnly&&!PERCUSSION_INSTRUMENTS.includes(instrumentId))?"harp":(INSTRUMENT_SOUND_MAP[instrumentId]||"harp");}
+
 // N.1 CBND 乐器顺序
 const CBND_INSTRUMENT_ORDER=['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling'];
 function getCBNDInstrumentId(instrumentName){const idx=CBND_INSTRUMENT_ORDER.indexOf(instrumentName);return idx===-1?0:idx;}
@@ -74,5 +480,168 @@ function exportToCBND(chainCmds,tempo,loop=null){
     return writer.toUint8Array();
 }
 
-var CBNoteCore=Object.freeze({exportToCBND});
+// N.4 位读取器与解析 CBND
+class BitReader{
+    constructor(bytes){this.bytes=bytes;this.bitIndex=0;this.length=bytes.length*8;}
+    readBits(bitLength){
+        if(this.bitIndex+bitLength>this.length)throw new ScoreError('CBND_EOF','BitReader read out of range');
+        let value=0;
+        for(let i=0;i<bitLength;i++){
+            const byteIndex=Math.floor(this.bitIndex/8);
+            const bitOffset=7-(this.bitIndex%8);
+            const bit=(this.bytes[byteIndex]>>bitOffset)&1;
+            value=(value<<1)|bit;
+            this.bitIndex++;
+        }
+        return value;
+    }
+}
+function parseCBND(arrayBuffer){
+    const bytes=new Uint8Array(arrayBuffer);
+    const reader=new BitReader(bytes);
+    const tempo=reader.readBits(8);
+    const startMarker=reader.readBits(16);
+    if(startMarker!==0)throw new ScoreError('CBND_START','Bad CBND start marker');
+    const allNotes=[];
+    let maxTick=0;
+    let isEnd=false;
+    while(!isEnd){
+        const instrId=reader.readBits(4);
+        const key=reader.readBits(7);
+        let tVal;
+        while(true){
+            tVal=reader.readBits(16);
+            if(tVal===0)break;
+            else if(tVal===0xFFFF){isEnd=true;break;}
+            else{
+                const tick=tVal-1;
+                if(tick>maxTick)maxTick=tick;
+                allNotes.push({tick:tick,key:key,velocity:100,instrument:instrId,channel:0});
+            }
+        }
+    }
+    const songLength=maxTick+1;
+    // N.4.1 循环标记
+    let loop=null;
+    if(reader.length-reader.bitIndex>=24){
+        const loopRaw=reader.readBits(16);
+        const loopCnt=reader.readBits(8);
+        if(loopRaw>=1&&loopRaw<=0xFFFE&&(loopRaw-1)<songLength){
+            loop={enabled:true,startTick:loopRaw-1,totalLoops:loopCnt,songLength:songLength};
+        }
+    }
+    return{notes:allNotes,songLength,tempo,loop};
+}
+
+// T.3.1 NBS 编码
+const NBS_SOUND_TO_INSTRUMENT=(function(){
+    const m={};
+    for(const[id,name]of Object.entries(INSTRUMENT_SOUND_MAP))m[name]=+id;
+    return m;
+})();
+function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,harpOnly=false){
+    const bytes=[];
+    const u8=v=>{bytes.push(v&0xFF);};
+    const i16=v=>{v=Math.max(-32768,Math.min(32767,v|0));bytes.push(v&0xFF,(v>>8)&0xFF);};
+    const i32=v=>{v=v|0;bytes.push(v&0xFF,(v>>8)&0xFF,(v>>16)&0xFF,(v>>24)&0xFF);};
+    const str=s=>{const b=new TextEncoder().encode(s||'');i32(b.length);for(let i=0;i<b.length;i++)bytes.push(b[i]);};
+    const byTick=new Map();
+    let dropped=0;
+    for(const n of notes){
+        const key=foldKeyIntoRange(n.key,9,97);
+        if(key<9||key>97){dropped++;continue;}
+        const instr=NBS_SOUND_TO_INSTRUMENT[getSoundFileName(n.instrument,harpOnly)];
+        if(instr===undefined){dropped++;continue;}
+        let vel=Math.round(n.velocity===undefined?100:n.velocity);
+        vel=Math.max(0,Math.min(100,vel));
+        const t=n.tick|0;
+        let arr=byTick.get(t);
+        if(!arr){arr=[];byTick.set(t,arr);}
+        arr.push({instr:instr,keyByte:key-9,vel:vel});
+    }
+    if(byTick.size===0)throw new ScoreError('NBS_EMPTY','No notes to write to NBS');
+    const ticks=[...byTick.keys()].sort((a,b)=>a-b);
+    const instrSet=new Set();
+    for(const arr of byTick.values())for(const x of arr)instrSet.add(x.instr);
+    const instrOrder=[...instrSet].sort((a,b)=>a-b);
+    const maxPoly=new Map();
+    for(const id of instrOrder)maxPoly.set(id,1);
+    for(const arr of byTick.values()){
+        const per=new Map();
+        for(const x of arr)per.set(x.instr,(per.get(x.instr)||0)+1);
+        for(const[id,c]of per)if(c>maxPoly.get(id))maxPoly.set(id,c);
+    }
+    const layerStart=new Map();
+    let layerCount=0;
+    for(const id of instrOrder){layerStart.set(id,layerCount);layerCount+=maxPoly.get(id);}
+    const songLen=Math.max(1,Math.min(32767,Math.round(songLength||1)));
+    const tempoField=Math.max(1,Math.min(32767,Math.round((tempoValue||20)*100)));
+    const lp=loopInfo&&loopInfo.enabled?loopInfo:null;
+    const loopOn=!!(lp&&(lp.startTick|0)>=0&&(lp.startTick|0)<songLen);
+    i16(0);
+    u8(5);
+    u8(16);
+    i16(songLen);
+    i16(layerCount);
+    str(songName||'');
+    str(songAuthor||'');
+    str('');
+    str('');
+    i16(tempoField);
+    u8(0);u8(10);u8(4);
+    i32(0);i32(0);i32(0);i32(0);i32(0);
+    str('');
+    u8(loopOn?1:0);
+    u8(loopOn?Math.max(0,Math.min(255,lp.totalLoops|0)):0);
+    i16(loopOn?(lp.startTick|0):0);
+    let prevTick=-1;
+    for(const t of ticks){
+        i16(t-prevTick);
+        prevTick=t;
+        const arr=byTick.get(t);
+        const byInstr=new Map();
+        for(const x of arr){
+            let a=byInstr.get(x.instr);
+            if(!a){a=[];byInstr.set(x.instr,a);}
+            a.push(x);
+        }
+        const slots=[];
+        for(const id of instrOrder){
+            const list=byInstr.get(id);
+            if(!list)continue;
+            list.sort((a,b)=>b.keyByte-a.keyByte);
+            const base=layerStart.get(id);
+            for(let i=0;i<list.length;i++)slots.push({layer:base+i,note:list[i]});
+        }
+        slots.sort((a,b)=>a.layer-b.layer);
+        let prevLayer=-1;
+        for(const s of slots){
+            i16(s.layer-prevLayer);
+            prevLayer=s.layer;
+            u8(s.note.instr);
+            u8(s.note.keyByte);
+            u8(s.note.vel);
+            u8(100);
+            i16(0);
+        }
+        i16(0);
+    }
+    i16(0);
+    for(const id of instrOrder){
+        const cnt=maxPoly.get(id);
+        const nm=INSTRUMENT_SOUND_MAP[id]||('inst'+id);
+        for(let i=0;i<cnt;i++){
+            str(cnt>1?(nm+' '+(i+1)):nm);
+            u8(0);
+            u8(100);
+            u8(100);
+        }
+    }
+    u8(0);
+    return{dropped:dropped,bytes:new Uint8Array(bytes)};
+}
+
+var CBNoteCore=Object.freeze({
+    parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile
+});
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;
