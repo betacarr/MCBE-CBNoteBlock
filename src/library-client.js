@@ -71,10 +71,15 @@ const CBNoteLibrary = (() => {
             return buffer;
         }
         let body;
+        if (response.ok) expect(typeof response.json === 'function');
         try {
             body = await response.json();
         } catch (cause) {
-            if (response.ok) throw new LibraryError('invalid', { status, cause });
+            // 成功响应的流中断与 JSON 语法错误分别处理。HTTP 失败仍保留原状态码。
+            if (response.ok) {
+                const kind = cause instanceof TypeError ? 'network' : 'invalid';
+                throw new LibraryError(kind, { status, cause });
+            }
         }
         if (!response.ok || (body && body.ok === false)) {
             const error = isRecord(body && body.error) ? body.error : {};
@@ -126,21 +131,30 @@ const CBNoteLibrary = (() => {
             if (etag) init.headers = { 'If-None-Match': etag };
             const entry = pending.get(key) || start(path, init, timeout, binary, key);
             entry.users++;
-            let onAbort;
+            let onAbort, subscribed = true;
+            function leave() {
+                if (!subscribed) return;
+                subscribed = false;
+                if (--entry.users === 0 && signal && signal.aborted) {
+                    if (pending.get(key) === entry) pending.delete(key);
+                    entry.abort('cancelled');
+                }
+            }
             try {
                 if (!signal) return await entry.promise;
                 const stop = new Promise((_, reject) => {
-                    onAbort = () => reject(new LibraryError('cancelled'));
+                    onAbort = () => {
+                        // 同步摘除最后一个订阅者，关闭后立即重开不会接上已取消的传输。
+                        leave();
+                        reject(new LibraryError('cancelled'));
+                    };
                     signal.addEventListener('abort', onAbort, { once: true });
                     if (signal.aborted) onAbort();
                 });
                 return await Promise.race([entry.promise, stop]);
             } finally {
                 if (onAbort) signal.removeEventListener('abort', onAbort);
-                if (--entry.users === 0 && signal && signal.aborted) {
-                    if (pending.get(key) === entry) pending.delete(key);
-                    entry.abort('cancelled');
-                }
+                leave();
             }
         };
     }
@@ -171,14 +185,20 @@ const CBNoteLibrary = (() => {
         return prefix + 'page=' + page + '&size=' + size + '&sort=' + sort + '&order=' + order;
     }
 
+    // 缺少总页数时可以用默认值显示，只有明确的页数才能淘汰同一查询的其他页。
+    function pageLimit(body) {
+        return body.totalPages == null ? null : Math.max(1, body.totalPages);
+    }
+
     function normalizePage(body) {
-        expect(body.ok === true && Array.isArray(body.items));
+        expect(isRecord(body) && body.ok === true && Array.isArray(body.items));
+        expect(body.unchanged == null || body.unchanged === false);
         expect(body.total == null || isCount(body.total));
         expect(body.totalPages == null || isCount(body.totalPages));
         expect(body.sha256 == null || typeof body.sha256 === 'string');
         return Object.freeze({
             items: Object.freeze(body.items.map(item => song(item))),
-            total: body.total || 0, totalPages: body.totalPages || 1
+            total: body.total || 0, totalPages: pageLimit(body) || 1
         });
     }
 
@@ -188,68 +208,160 @@ const CBNoteLibrary = (() => {
         if (map.size > limit) map.delete(map.keys().next().value);
     }
 
-    function createPages(request, baseUrl, storage) {
-        const pages = new Map();
-        const storageKey = 'cbnd_api_pages_v2:' + baseUrl;
-        let saved = new Map();
-        if (storage) {
-            try {
-                const entries = JSON.parse(storage.getItem(storageKey));
-                if (Array.isArray(entries)) saved = new Map(entries.slice(-60));
-            } catch (_) { /* 禁用存储或旧缓存损坏时仅用内存。 */ }
-        }
-        function restore(path) {
-            const record = saved.get(path);
-            if (record && typeof record.etag === 'string' && record.etag) {
-                try {
-                    return { ...record, value: normalizePage(record.body) };
-                } catch (_) { saved.delete(path); }
+    // 同一关键词、每页大小和排序才共享页数上限。关键词已编码，不会误匹配其中的 page=。
+    function pageGroup(path) {
+        return path.replace(/page=\d+&/, '');
+    }
+
+    function prunePages(map, path, totalPages) {
+        if (totalPages == null) return false;
+        const group = pageGroup(path);
+        let changed = false;
+        for (const key of map.keys()) {
+            const match = /page=(\d+)&/.exec(key);
+            if (match && Number(match[1]) > totalPages && key.replace(match[0], '') === group) {
+                map.delete(key);
+                changed = true;
             }
         }
-        function save(path, record) {
-            if (record) limitedSet(pages, path, record, 30);
-            else pages.delete(path);
+        return changed;
+    }
+
+    // 共用同一存储对象的视图只共享在途次序。没有会话存储时由实例自行管理。
+    const sessionReads = new WeakMap();
+    function createPages(request, baseUrl, storage) {
+        const pages = new Map();
+        if (!isRecord(storage)) storage = null;
+        const reads = sessionReads.get(storage) || new Set();
+        if (storage) sessionReads.set(storage, reads);
+        const storageKey = 'cbnd_api_pages_v2:' + baseUrl;
+        let saved = new Map(), serialized = null;
+
+        // 会话快照兼容旧的 [path, {body, etag}]，其中 etag 仅属于普通 URL，可缺省。
+        function syncStorage() {
             if (!storage) return;
-            if (record && record.etag) {
-                limitedSet(saved, path, { etag: record.etag, body: record.body }, 60);
-            } else if (!saved.delete(path)) return;
-            try { storage.setItem(storageKey, JSON.stringify([...saved])); } catch (_) {}
+            let raw;
+            try {
+                raw = storage.getItem(storageKey);
+            } catch (_) {
+                storage = null;
+                saved.clear();
+                return;
+            }
+            if (raw === serialized) return;
+            // 另一客户端写过同一会话，后续读写以最新的快照集合为准。
+            serialized = raw;
+            let entries;
+            try { entries = JSON.parse(raw); } catch (_) {}
+            if (!Array.isArray(entries)) {
+                saved.clear();
+                return;
+            }
+            saved = new Map(entries.filter(pair => Array.isArray(pair) &&
+                typeof pair[0] === 'string' && isRecord(pair[1])).slice(-60));
+            pages.clear();
         }
+
+        function restore(path, requestedPage) {
+            const record = saved.get(path);
+            if (!record) return;
+            try {
+                const value = normalizePage(record.body);
+                expect(requestedPage <= value.totalPages);
+                const tag = record.etag;
+                const etag = typeof tag === 'string' && /^[\x20-\x7e\x80-\xff]+$/.test(tag) ? tag : null;
+                return { body: record.body, value, etag };
+            } catch (_) { saved.delete(path); }
+        }
+
+        function save(path, requestedPage, record) {
+            syncStorage();
+            const { body, value, etag } = record;
+            const inRange = requestedPage <= value.totalPages;
+            const limit = pageLimit(body);
+            prunePages(pages, path, limit);
+            if (inRange) limitedSet(pages, path, record, 30);
+            if (!storage) return;
+            let changed = prunePages(saved, path, limit);
+            if (inRange) {
+                const previous = saved.get(path);
+                // 并发订阅者共用同一响应。普通 URL 的校验器变化也需要写回。
+                if (!previous || (previous.etag || null) !== etag ||
+                    (previous.body !== body && JSON.stringify(previous.body) !== JSON.stringify(body))) {
+                    limitedSet(saved, path, { body, etag }, 60);
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            try {
+                const text = JSON.stringify([...saved]);
+                storage.setItem(storageKey, text);
+                serialized = text;
+            } catch (_) {
+                // 无写权限或空间不足时仍可用已校验的内存页。
+                storage = null;
+                saved.clear();
+            }
+        }
+
+        function confirm(current, response, body) {
+            const limit = pageLimit(body);
+            // Set 按发起顺序遍历。共用传输的订阅者拿到同一个 response，不会相互淘汰。
+            if ((current.replacedBy && current.replacedBy !== response) ||
+                (current.newerLimit != null && limit != null && current.newerLimit !== limit)) {
+                throw new LibraryError('cancelled');
+            }
+            for (const prior of reads) {
+                if (prior === current) break;
+                if (prior.group !== current.group) continue;
+                if (prior.page === current.page || (limit != null && prior.page > limit)) prior.replacedBy = response;
+                if (limit != null) prior.newerLimit = limit;
+            }
+        }
+
         return async function page(params = {}, { signal, onCached } = {}) {
             cancelled(signal);
             const path = pagePath(params);
             const requestedPage = params.page || 1;
+            syncStorage();
             const local = pages.get(path);
-            const hit = local || restore(path);
+            const hit = local || restore(path, requestedPage);
             if (hit && onCached) onCached(hit.value);
             // 指纹查询与原 URL 是不同的资源，不能混用 ETag。
             const fp = local && local.body.sha256;
             const url = fp ? path + '&sha256=' + encodeURIComponent(fp) : path;
-            let response;
+            const current = { group: baseUrl + pageGroup(path), page: requestedPage };
+            reads.add(current);
             try {
-                response = await request(url, { signal, etag: !fp && hit && hit.etag });
+                let response = await request(url, { signal, etag: !fp && hit && hit.etag });
                 cancelled(signal);
                 if (response.status === 304 || response.body.unchanged === true) {
                     if (hit) {
+                        confirm(current, response, hit.body);
                         limitedSet(pages, path, hit, 30);
                         return hit.value;
                     }
                     // 缓存已被清空时无条件重取一次，避免把空响应当作空页。
+                    if (current.replacedBy) throw new LibraryError('cancelled');
                     response = await request(path, { signal });
+                    cancelled(signal);
                 }
+                const { body, etag } = response;
+                const value = normalizePage(body);
+                confirm(current, response, body);
+                // 指纹 URL 的 ETag 不能用于普通 URL，也不能沿用旧版的 ETag。
+                save(path, requestedPage, { value, body, etag: url === path ? etag || null : null });
+                return value;
             } catch (error) {
+                cancelled(signal);
+                if (current.replacedBy) throw new LibraryError('cancelled');
                 if (hit && (error.kind === 'network' || error.kind === 'timeout')) {
                     return { ...hit.value, stale: true };
                 }
                 throw error;
+            } finally {
+                reads.delete(current);
             }
-            cancelled(signal);
-            const { body, etag } = response;
-            expect(body && body.unchanged !== true);
-            const value = normalizePage(body);
-            // 曲库缩页时同时淘汰内存和会话中的越界旧页。
-            save(path, requestedPage <= value.totalPages ? { value, body, etag: fp ? null : etag } : null);
-            return value;
         };
     }
 

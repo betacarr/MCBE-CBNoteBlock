@@ -227,8 +227,14 @@ test('缓存禁用或损坏仍可请求。只保存校验过的成功响应，�
     const { client } = fixture((_, n) => n === 1 ? json({ ok: true, items: [{}] }, '"bad"') : json(page), { storage });
     await assert.rejects(client.page(), { kind: 'invalid' });
     await client.page({}, { onCached: assert.fail });
-    for (let i = 0; i < 30; i++) await client.page({ query: String(i) });
-    await client.page({}, { onCached: assert.fail });
+    // 只验证内存的 30 页上限，避免淘汰后仍能从 60 条会话快照中恢复。
+    const memoryOnly = fixture(() => json(page)).client;
+    await memoryOnly.page();
+    for (let i = 0; i < 30; i++) await memoryOnly.page({ query: String(i) });
+    await memoryOnly.page({}, { onCached: assert.fail });
+    let retained;
+    await memoryOnly.page({ query: '29' }, { onCached: data => { retained = data; } });
+    assert.equal(retained.items[0].id, item.id);
 });
 
 const upload = { bytes: Uint8Array.of(20, 0, 0, 1), name: '测试 +&', sourceType: 1, licenseType: 2 };
@@ -335,5 +341,300 @@ test('列表缩短导致页码失效后，不能再回退到那一页的旧数�
     assert.equal((await client.page(params)).totalPages, 1);
     for (const c of [client, fixture(offline, { storage }).client]) {
         await assert.rejects(c.page(params, { onCached: assert.fail }), { kind: 'network' });
+    }
+});
+
+const pagesKey = 'cbnd_api_pages_v2:' + base;
+const firstPath = '/api/songs?page=1&size=12&sort=time&order=desc';
+const version = n => ({ ...page, sha256: 'fp' + n, items: [{ ...item, name: 'v' + n }] });
+function countedStorage() {
+    const store = memoryStorage();
+    return {
+        writes: 0,
+        getItem: store.getItem,
+        setItem(key, value) { this.writes++; store.setItem(key, value); },
+        entries() { return new Map(JSON.parse(this.getItem(pagesKey) || '[]')); }
+    };
+}
+async function assertOfflinePage(client, name, params = {}) {
+    const cached = [];
+    const result = await client.page(params, { onCached: value => cached.push(value.items[0].name) });
+    assert.deepEqual(cached, [name]);
+    assert.equal(result.stale, true);
+    assert.equal(result.items[0].name, name);
+}
+
+for (const tag of ['"e2"', undefined]) {
+    test('指纹更新' + (tag ? '带 ETag' : '无 ETag') + '，重建客户端离线回显新版，恢复时按普通 URL 重新验证', async () => {
+        const storage = countedStorage();
+        const { client, calls } = fixture((_, n) => n === 1 ? json(version(1), '"e1"') : json(version(2), tag), { storage });
+        assert.equal((await client.page()).items[0].name, 'v1');
+        assert.equal(storage.entries().get(firstPath).etag, '"e1"');
+        const before = fixture(offline, { storage });
+        await assertOfflinePage(before.client, 'v1');
+        assert.equal(before.calls[0].init.headers['If-None-Match'], '"e1"');
+
+        const painted = [];
+        const refreshed = await client.page({}, { onCached: data => painted.push(data.items[0].name) });
+        assert.deepEqual(painted, ['v1']);
+        assert.equal(refreshed.items[0].name, 'v2');
+        assert.deepEqual(calls.map(c => c.path), [firstPath, firstPath + '&sha256=fp1']);
+        assert.equal(calls[1].init.headers, undefined);
+        assert.equal(storage.entries().get(firstPath)?.body.items[0].name, 'v2');
+        assert.equal(storage.writes, 2);
+
+        const after = fixture((_, n) => n === 1 ? offline() : json(version(3), '"e3"'), { storage });
+        await assertOfflinePage(after.client, 'v2');
+        assert.equal((await after.client.page()).items[0].name, 'v3');
+        assert.equal(after.calls.length, 2);
+        assert.ok(after.calls.every(c => c.path === firstPath && !c.init.headers));
+        assert.equal(storage.entries().get(firstPath).etag, '"e3"');
+        assert.equal(storage.writes, 3);
+        await assertOfflinePage(fixture(offline, { storage }).client, 'v3');
+    });
+}
+
+test('普通 URL 无校验器也可持久回显，正文超时返回 stale，HTTP 和协议错误不改快照', async () => {
+    const storage = countedStorage();
+    await fixture(() => json(page), { storage }).client.page();
+    const stuck = { ok: true, status: 200, json: () => new Promise(() => {}) };
+    const hit = fixture(() => stuck, { storage, timeouts: { request: 10 } });
+    await assertOfflinePage(hit.client, item.name);
+    assert.ok(hit.calls[0].init.signal.aborted);
+    for (const [kind, response] of [
+        ['http', new Response('busy', { status: 500 })],
+        ['api', json({ ok: false, error: { code: 'INTERNAL' } })],
+        ['invalid', json({ ...page, items: [null] }, '"bad"')],
+        ['invalid', new Response('bad json')],
+        ['invalid', json({ ...page, unchanged: 'bad' })],
+        ['invalid', json({ ...page, sha256: {} })]
+    ]) {
+        const { client } = fixture(() => response, { storage });
+        const cached = [];
+        await assert.rejects(client.page({}, { onCached: value => cached.push(value) }), { kind });
+        assert.equal(cached.length, 1);
+        assert.equal(cached[0].items[0].name, item.name);
+    }
+    await assertOfflinePage(fixture(offline, { storage }).client, item.name);
+    assert.equal(storage.writes, 1);
+});
+
+test('unchanged 与 304 只复用有效快照，合并并发 GET 且不重复写入', async () => {
+    const storage = countedStorage();
+    const { client, calls } = fixture((_, n) => n === 1 ? json(version(1), '"e1"')
+        : json({ ok: true, unchanged: true }, '"fp-tag"'), { storage });
+    const [first, second] = await Promise.all([client.page(), client.page()]);
+    assert.deepEqual(first, second);
+    assert.equal(calls.length, 1);
+    assert.equal(storage.writes, 1);
+    assert.deepEqual(await client.page(), first);
+    assert.equal(calls[1].path, firstPath + '&sha256=fp1');
+    const restored = fixture(noChange, { storage });
+    assert.deepEqual(await restored.client.page(), first);
+    assert.equal(restored.calls.length, 1);
+    assert.equal(restored.calls[0].init.headers['If-None-Match'], '"e1"');
+    const same = fixture(() => json(version(1), '"e1"'), { storage });
+    assert.deepEqual(await same.client.page(), first);
+    assert.equal(storage.writes, 1);
+});
+
+test('兼容旧会话记录。坏条目不影响其他页，缺少有效快照的 304 只重取一次', async () => {
+    const storage = countedStorage();
+    const otherPath = firstPath.replace('page=1', 'page=2');
+    storage.setItem(pagesKey, JSON.stringify([
+        [firstPath, { etag: '"old"', body: page }], null,
+        [otherPath, { etag: '"broken"', body: { ...page, items: [null] } }]
+    ]));
+    const { client, calls } = fixture((_, n) => n < 3 ? noChange() : json(version(2)), { storage });
+    assert.equal((await client.page()).items[0].name, item.name);
+    assert.equal(calls[0].init.headers['If-None-Match'], '"old"');
+    assert.equal((await client.page({ page: 2 }, { onCached: assert.fail })).items[0].name, 'v2');
+    assert.deepEqual(calls.map(c => c.path), [firstPath, otherPath, otherPath]);
+    assert.ok(calls.slice(1).every(c => !c.init.headers));
+    await assertOfflinePage(fixture(offline, { storage }).client, 'v2', { page: 2 });
+});
+
+test('没有快照时重复的 304 或 unchanged 不能写入，存储不可读写时内存仍可回显', async () => {
+    for (const reply of [noChange, () => json({ ok: true, unchanged: true })]) {
+        const storage = countedStorage();
+        const { client, calls } = fixture(reply, { storage });
+        await assert.rejects(client.page(), { kind: 'invalid' });
+        assert.equal(calls.length, 2);
+        assert.equal(storage.writes, 0);
+    }
+    for (const storage of [{ getItem: offline, setItem: offline }, { getItem: () => '{', setItem: offline }]) {
+        const { client } = fixture((_, n) => n === 1 ? json(page) : offline(), { storage });
+        await client.page();
+        await assertOfflinePage(client, item.name);
+    }
+});
+
+test('会话最多 60 条快照，服务地址之间相互隔离', async () => {
+    const storage = countedStorage();
+    const { client } = fixture(() => json(page), { storage });
+    for (let i = 0; i < 61; i++) await client.page({ query: String(i) });
+    assert.equal(storage.entries().size, 60);
+    const restored = fixture(offline, { storage }).client;
+    await assert.rejects(restored.page({ query: '0' }, { onCached: assert.fail }), { kind: 'network' });
+    for (const query of ['1', '60']) await assertOfflinePage(restored, item.name, { query });
+    const other = fixture(offline, { storage, baseUrl: 'https://other.invalid' }).client;
+    await assert.rejects(other.page({ query: '60' }, { onCached: assert.fail }), { kind: 'network' });
+    assert.equal(storage.writes, 61);
+});
+
+test('第一页报告缩页时同步淘汰同一查询的越界页，保留其他查询与分页规格', async () => {
+    const storage = countedStorage();
+    const { client } = fixture((_, n) => {
+        if (n <= 4) return json(page, '"old"');
+        if (n === 5) return json({ ...page, total: 1, totalPages: 1 });
+        return offline();
+    }, { storage });
+    for (const params of [{ page: 2 }, { page: 3 }, { page: 3, size: 5 }, { query: 'B', page: 2 }, {}]) {
+        await client.page(params);
+    }
+    for (const c of [client, fixture(offline, { storage }).client]) {
+        for (const p of [2, 3]) await assert.rejects(c.page({ page: p }, { onCached: assert.fail }), { kind: 'network' });
+        await assertOfflinePage(c, item.name, { page: 3, size: 5 });
+        await assertOfflinePage(c, item.name, { query: 'B', page: 2 });
+    }
+});
+
+test('取消指纹校验后同一页立即重开，迟到的响应不能落盘或覆盖新快照', async () => {
+    const storage = countedStorage(), late = deferred();
+    const { client, calls } = fixture((_, n) => {
+        if (n === 1) return json(version(1), '"e1"');
+        if (n === 2) return late.promise;
+        return json(version(3), '"e3"');
+    }, { storage });
+    await client.page();
+    const latest = library.createLatest();
+    const run = () => latest.run(signal => client.page({}, { signal }));
+    const old = assert.rejects(run(), { kind: 'cancelled' });
+    latest.cancel();
+    const next = run();
+    assert.equal(calls.length, 3);
+    assert.equal((await next).items[0].name, 'v3');
+    late.resolve(json(version(2)));
+    await old;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls[1].init.signal.aborted, true);
+    assert.equal(storage.writes, 2);
+    await assertOfflinePage(fixture(offline, { storage }).client, 'v3');
+});
+
+test('取消单个订阅者不影响其他订阅者，最后一次取消不能触发 stale 或持久化', async () => {
+    const storage = countedStorage(), slow = deferred();
+    const { client, calls } = fixture((_, n) => n === 1 ? json(version(1)) : slow.promise, { storage });
+    await client.page();
+    const a = new AbortController(), b = new AbortController();
+    const first = assert.rejects(client.page({}, { signal: a.signal }), { kind: 'cancelled' });
+    const second = assert.rejects(client.page({}, { signal: b.signal }), { kind: 'cancelled' });
+    a.abort();
+    await first;
+    assert.equal(calls[1].init.signal.aborted, false);
+    b.abort();
+    await second;
+    assert.equal(calls[1].init.signal.aborted, true);
+    slow.resolve(json(version(2)));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, 2);
+    assert.equal(storage.writes, 1);
+    await assertOfflinePage(fixture(offline, { storage }).client, 'v1');
+});
+
+test('多个客户端共享会话时后写入的其他查询不会覆盖已经刷新的快照', async () => {
+    const storage = countedStorage();
+    const first = fixture((_, n) => json(version(n), '"e' + n + '"'), { storage }).client;
+    await first.page();
+    const second = fixture(({ path }) => path.includes('q=extra') ? json(page) : offline(), { storage }).client;
+    await assertOfflinePage(second, 'v1');
+    await first.page();
+    await second.page({ query: 'extra' });
+    const restored = fixture(offline, { storage }).client;
+    await assertOfflinePage(restored, 'v2');
+    await assertOfflinePage(restored, item.name, { query: 'extra' });
+});
+
+test('读取 JSON 期间网络中断可以回退，错误响应的 HTTP 状态优先', async () => {
+    const storage = countedStorage();
+    const { client } = fixture((_, n) => {
+        if (n === 1) return json(page);
+        return { ok: n === 2, status: n === 2 ? 200 : 503, json: offline };
+    }, { storage });
+    await client.page();
+    await assertOfflinePage(client, item.name);
+    await assert.rejects(client.page(), { kind: 'http', status: 503 });
+    assert.equal(storage.writes, 1);
+});
+
+test('新结果确认缩页后，迟到的越界完整页、304 和断网都不能复活旧页', async () => {
+    for (const reply of [() => json(version(2)), noChange, offline]) {
+        const storage = countedStorage(), slow = deferred();
+        const { client } = fixture(async (_, n) => {
+            if (n === 1) return json(version(1), '"e1"');
+            if (n === 2) {
+                await slow.promise;
+                return reply();
+            }
+            if (n === 3) return json({ ...version(3), total: 1, totalPages: 1 });
+            return offline();
+        }, { storage });
+        const last = { page: 3 };
+        await client.page(last);
+        const late = assert.rejects(client.page(last), { kind: 'cancelled' });
+        await client.page();
+        slow.resolve();
+        await late;
+        for (const c of [client, fixture(offline, { storage }).client]) {
+            await assert.rejects(c.page(last, { onCached: assert.fail }), { kind: 'network' });
+        }
+        assert.equal(storage.writes, 2);
+    }
+});
+
+test('同一会话中先发后到的请求不覆盖其他客户端已确认的同页和新页数', async () => {
+    for (const newer of [{}, { page: 3 }]) {
+        const storage = countedStorage(), slow = deferred();
+        const first = fixture(() => slow.promise, { storage }).client;
+        const second = fixture(() => json(version(2)), { storage }).client;
+        const late = assert.rejects(first.page(), { kind: 'cancelled' });
+        await second.page(newer);
+        slow.resolve(json({ ...version(1), total: 1, totalPages: 1 }));
+        await late;
+        await assertOfflinePage(fixture(offline, { storage }).client, 'v2', newer);
+        assert.equal(storage.writes, 1);
+    }
+});
+
+test('并行分页互不取消，带信号与不带信号的订阅者均可取得同一个响应', async () => {
+    const storage = countedStorage(), slow = deferred();
+    const { client, calls } = fixture((_, n) => n === 1 ? slow.promise : json(version(2)), { storage });
+    const a = client.page({}, { signal: new AbortController().signal });
+    const b = client.page();
+    await client.page({ page: 2 });
+    slow.resolve(json(version(1)));
+    assert.deepEqual(await a, await b);
+    assert.equal(calls.length, 2);
+    assert.equal(storage.writes, 2);
+    const offlineClient = fixture(offline, { storage }).client;
+    await assertOfflinePage(offlineClient, 'v1');
+    await assertOfflinePage(offlineClient, 'v2', { page: 2 });
+});
+
+test('页数缺省时保留其他页，损坏的校验头不影响快照或后续普通请求', async () => {
+    const storage = countedStorage();
+    storage.setItem(pagesKey, JSON.stringify([[firstPath, { etag: '损坏\n', body: version(1) }]]));
+    const { client, calls } = fixture((_, n) => {
+        if (n === 1) return json(version(2));
+        if (n === 2) return json({ ok: true, items: [item] });
+        return offline();
+    }, { storage });
+    await client.page({ page: 3 });
+    let cached;
+    await client.page({}, { onCached(data) { cached = data; } });
+    assert.equal(cached.items[0].name, 'v1');
+    assert.equal(calls[1].init.headers, undefined);
+    for (const c of [client, fixture(offline, { storage }).client]) {
+        await assertOfflinePage(c, 'v2', { page: 3 });
     }
 });
