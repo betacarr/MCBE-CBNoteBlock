@@ -146,6 +146,8 @@ Before export the page reports notes, repeaters, dust, rows, layers, size and ma
 
 Data comes from **`https://api.c.zero0.asia`**.
 
+Only `index.html` is needed for offline use. The [HTTP contract](docs/library-api.md) and [client, build and test guide](docs/library-client.md) are available in Chinese.
+
 - Search by name, or `#ID` for an exact match.
 - Paging, page jump, and sorting (time / name / duration / instrument groups / downloads, asc or desc).
 - Random picks on the landing view.
@@ -157,8 +159,8 @@ Data comes from **`https://api.c.zero0.asia`**.
 
 After a local file parses successfully, an **Upload to library** panel appears (only while the API is online):
 
-- The page builds the `.cbnd` locally, computes SHA-256 and asks the server whether it already exists — **no bytes are sent when it is a duplicate**;
-- Remaining hourly quota and a quota reset countdown are shown before uploading;
+- The page builds the `.cbnd` locally and computes SHA-256. **If the pre-check confirms a duplicate, the file is never sent.**
+- The countdown estimates the next local hour. The page shows the remaining quota when the upload response includes it.
 - Server limits: 512 KB per file, per-IP hourly quota;
 - Accepted uploads go to a **review queue** and appear in the library only after admin approval (the page shows the review ID).
 

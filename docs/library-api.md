@@ -2,6 +2,8 @@
 
 本文按 [Issue #1](https://github.com/betacarr/MCBE-CBNoteBlock/issues/1) 的曲库范围整理。依据为上游 `cdf6e77` 的 [dev.html](https://github.com/Zero-Raltal/MCBE-CBNoteBlock/blob/cdf6e77/dev.html) 和单文件 `index.html`。仓库没有服务端源码。下文的「确认」指客户端实际发送或读取的内容。示例是本地构造的最小数据，未经线上探测。
 
+开发接入、行为变化、模拟示例和测试命令见[客户端指南](library-client.md)。
+
 ## 请求与响应
 
 默认 API 根地址为 `https://api.c.zero0.asia`。请求使用路径和查询参数，文本按 `encodeURIComponent` 编码。除投稿外均为 GET。基线的 `apiFetch` 设置 `cache: 'no-store'`，没有主动附加登录凭据。分享站点的地址独立于 API。
