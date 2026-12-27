@@ -32,6 +32,15 @@ function midi(key = 60) {
     const track = [0, 0x90, key, 100, 8, 0x80, key, 0, 0x81, 0x38, 0x90, key, 70, 8, 0x80, key, 0, 0, 0xff, 47, 0];
     return Buffer.from([0x4d, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96, 0x4d, 84, 114, 107, 0, 0, 0, track.length, ...track]);
 }
+function pulseMidi(count, delta = 10) {
+    const data = Buffer.alloc(26 + count * 8);
+    midi().copy(data, 0, 0, 18);
+    data.writeUInt16BE(100, 12);
+    data.writeUInt32BE(count * 8 + 4, 18);
+    data.fill(Buffer.from([0, 0x90, 60, 90, delta, 0x80, 60, 0]), 22, data.length - 4);
+    data.set([0, 0xff, 47, 0], data.length - 4);
+    return data;
+}
 function cbnd(key = 48, loop = false) {
     let bits = '';
     const write = (n, length) => { bits += n.toString(2).padStart(length, '0'); };
@@ -149,6 +158,24 @@ async function controlReads(page) {
             }
         };
     });
+}
+
+// 模拟解析通过后的异常。只拦截一次，兼容发布页压缩后的函数名。
+async function failNextPreparation(page, stage) {
+    await page.evaluate(stage => {
+        function once(object, method, matches) {
+            const original = object[method];
+            object[method] = function(...args) {
+                if (!matches(...args)) return original.apply(this, args);
+                object[method] = original;
+                throw new RangeError('test-' + stage);
+            };
+        }
+        if (stage === 'command') once(Number.prototype, 'toFixed', digits => digits === 6);
+        if (stage === 'index') once(Map.prototype, 'set', (k, v) => k === 0 && Array.isArray(v) && !v.length);
+        if (stage === 'list') once(document, 'createDocumentFragment', () => true);
+        if (stage === 'waterfall') once(document.querySelector('#waterfallCanvas'), 'getContext', () => true);
+    }, stage);
 }
 
 async function importFile(page, name = '本地脉冲.mid', buffer = midi()) {
@@ -422,6 +449,208 @@ for (const file of ['dev.html', 'index.html']) {
         await page.evaluate(() => observed.releaseRead());
         assert.deepEqual(await snapshot(page), before);
         assert.deepEqual(await selectedFile(page), { name: 'A.mid', bytes: [...midi()] });
+    });
+
+    test(file + ' R3-C3 Java 16 万个同音脉冲成功换曲，指令、下载与重新授权后的投稿一致', async t => {
+        const { page, calls } = await open(t, file);
+        const java = page.locator('[name=targetPlatform][value=java]');
+        if (file === 'dev.html') await java.evaluate(el => el.click());
+        await importFile(page, 'A.mid', pulseMidi(4));
+        if (file === 'index.html') await java.evaluate(el => el.click());
+        await fillDraft(page, ['Title-A', '2', '3', 'credit-A']);
+        const a = await download(page, 'cbnd');
+        assert.equal(a.name, 'A.cbnd');
+        assert.equal(a.buffer.length, 15);
+        assert.match(await page.textContent('#cmd-block-0 pre'), /t=0\.\.3\}/);
+        const data = pulseMidi(160000);
+        assert.equal(data.length, 1280026);
+        await selectFile(page, 'B.mid', data);
+        await page.waitForFunction(() => observed.loads.length === 2 || document.querySelector('.toast.t-error'),
+            null, { timeout: 20000 });
+        assert.equal(await page.locator('.toast.t-error').count(), 0);
+        const state = await snapshot(page);
+        assert.equal(state.loads, 2);
+        assert.deepEqual(state.song, { origin: 'local', name: 'B', id: '' });
+        assert.match(state.file, /B\.mid$/);
+        assert.equal(await page.textContent('#tickDisplay'), 'Tick: 0 / 160019');
+        assert.match(await page.textContent('#wfNoteCount'), /160000/);
+        assert.equal(await page.locator('#chainList .cmd-block').count(), 1);
+        assert.match(await page.textContent('#cmd-block-0 pre'), /t=0\.\.159999\}/);
+        assert.deepEqual(await readDraft(page), ['B', '', '', '']);
+        const text = await download(page, 'text');
+        assert.equal(text.name, 'B.txt');
+        assert.match(text.buffer.toString(), /t=0\.\.159999\}/);
+        const b = await download(page, 'cbnd');
+        assert.equal(b.name, 'B.cbnd');
+        assert.ok(b.buffer.length > a.buffer.length);
+        await page.click('#apiUploadBtn');
+        await waitText(page, '#apiUploadStatus', '请选择来源属性');
+        assert.equal(calls.filter(c => c.method === 'POST' || c.path === '/api/upload/check').length, 0);
+        await fillDraft(page, ['Title-B', '4', '6', 'credit-B']);
+        await page.click('#apiUploadBtn');
+        await waitText(page, '#apiUploadStatus', '待审核编号 123');
+        const posts = calls.filter(c => c.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.deepEqual(Object.fromEntries(posts[0].query),
+            { name: 'Title-B.cbnd', sourceType: '4', licenseType: '6', source: 'credit-B' });
+        assert.deepEqual(posts[0].bytes, b.buffer);
+        assert.equal(posts[0].headers['x-content-sha256'], createHash('sha256').update(b.buffer).digest('hex'));
+    });
+
+    test(file + ' R3-C3 Java 稀疏长序列沿用原上限和分段，保留单刻及多刻间隙', async t => {
+        const { page } = await open(t, file);
+        await page.locator('[name=targetPlatform][value=java]').evaluate(el => el.click());
+        await page.locator('#enableSnap').evaluate(el => el.click());
+        // 由 e90f85b 对同一组合成脉冲生成的原始指令序列，逐字节比较分段和间隙。
+        for (const [delta, lengths, hash] of [
+            [20, [31490, 31490, 4923], 'a02d2c4a96d370f183534e94d74dade90ab2b8fff588ea848cc8bf72f705a725'],
+            [30, [31493, 31494, 17915], 'ece56419fbef41f1baf124ee652912e75e63f2659c2ea51650f75f42a213c46b']
+        ]) {
+            await importFile(page, '间隔' + delta + '.mid', pulseMidi(2200, delta));
+            const commands = await page.locator('#chainList .cmd-block pre').allTextContents();
+            assert.deepEqual(commands.map(c => c.length), lengths);
+            assert.equal(createHash('sha256').update(commands.join('\n')).digest('hex'), hash);
+        }
+    });
+
+    test(file + ' R3-C3 分享导入在生成时失败，恢复导入前的参数且不误触发成功通知', async t => {
+        const sharing = gate();
+        const pmt = { oct: 2, sb: 'shared', mode: 'custom', custom: 'note.snare', vel: 1, snap: 0 };
+        const { page } = await open(t, file, async call => {
+            if (call.path === '/api/download/42') await sharing.hold();
+        }, 'notice=false&shareid=42&pmt=' + Buffer.from(JSON.stringify(pmt)).toString('base64url'));
+        await sharing.started;
+        const controls = () => page.evaluate(() => ({
+            mode: document.querySelector('[name=soundMode]:checked').value,
+            custom: document.querySelector('#customSoundInput').value,
+            disabled: document.querySelector('#customSoundInput').disabled,
+            octave: document.querySelector('#octaveShift').value,
+            velocity: document.querySelector('#enableVelocity').checked,
+            snap: document.querySelector('#enableSnap').checked,
+            sb: document.querySelector('#scoreboardName').value,
+            cycle: document.querySelector('#cycleCmd').textContent
+        }));
+        const before = await controls();
+        await failNextPreparation(page, 'command');
+        sharing.release();
+        await page.waitForSelector('.toast.t-error');
+        assert.deepEqual(await controls(), before);
+        assert.ok(await page.isHidden('#shareModal'));
+        assert.equal((await snapshot(page)).loads, 0);
+        assert.equal(await selectedFile(page), null);
+        await importFile(page);
+        assert.deepEqual(await controls(), before);
+        await play(page);
+    });
+
+    test(file + ' R3-C3 指令、索引、瀑布图或列表绘制失败保留 A 的试听、导出与实际投稿内容', async t => {
+        const { page, calls } = await open(t, file);
+        await page.locator('[name=targetPlatform][value=java]').evaluate(el => el.click());
+        await failNextPreparation(page, 'command');
+        await expectImportFailure(page, '首次.mid', pulseMidi(6), 'test-command');
+        assert.equal(await selectedFile(page), null);
+        assert.equal((await snapshot(page)).loads, 0);
+        assert.ok(await page.isHidden('#apiUploadBox'));
+        assert.ok(await page.isHidden('#exportArea'));
+        await importFile(page, 'A.mid', pulseMidi(4));
+        const draft = ['Title-A', '2', '3', 'credit-A'];
+        await fillDraft(page, draft);
+        const before = await snapshot(page);
+        const text = await download(page, 'text');
+        const a = await download(page, 'cbnd');
+        await page.locator('#previewSpeed').evaluate(el => {
+            el.value = '0.1';
+            el.dispatchEvent(new Event('input'));
+        });
+        await page.click('#playBtn');
+        await page.waitForSelector('#playBtn.running');
+        for (const stage of ['command', 'index', 'waterfall', 'list']) {
+            await failNextPreparation(page, stage);
+            await expectImportFailure(page, 'B.cbnd', cbnd(62, true), 'test-' + stage);
+            assert.deepEqual(await snapshot(page), before, stage);
+            assert.deepEqual(await selectedFile(page), { name: 'A.mid', bytes: [...pulseMidi(4)] });
+            assert.deepEqual(await readDraft(page), draft);
+            assert.ok(await page.isVisible('#playBtn.running'));
+            assert.match(await page.textContent('#tickDisplay'), /\/ 23$/);
+            assert.match(await page.textContent('#wfNoteCount'), /4$/);
+        }
+        await page.click('#stopBtn');
+        assert.deepEqual(await download(page, 'text'), text);
+        assert.deepEqual(await download(page, 'cbnd'), a);
+        await page.click('#apiUploadBtn');
+        await waitText(page, '#apiUploadStatus', '待审核编号 123');
+        const posts = calls.filter(c => c.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.deepEqual(Object.fromEntries(posts[0].query),
+            { name: 'Title-A.cbnd', sourceType: '2', licenseType: '3', source: 'credit-A' });
+        assert.deepEqual(posts[0].bytes, a.buffer);
+        assert.equal(posts[0].headers['x-content-sha256'], createHash('sha256').update(a.buffer).digest('hex'));
+        // 重新解析也必须来自 A 的原始 MIDI，不能只恢复页面上的文件名。
+        await page.locator('#enableSnap').evaluate(el => el.click());
+        assert.deepEqual(await download(page, 'cbnd'), a);
+        await play(page);
+        await importFile(page, 'B.cbnd', cbnd(62, true));
+        assert.deepEqual((await download(page, 'cbnd')).buffer, cbnd(62, true));
+    });
+
+    test(file + ' R3-C3 A 预检期间同名大文件生成失败，只发送已确认的 A 和原授权', async t => {
+        const checking = gate();
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path === '/api/upload/check') await checking.hold();
+        });
+        await page.locator('[name=targetPlatform][value=java]').evaluate(el => el.click());
+        await importFile(page, 'A.mid', pulseMidi(4));
+        const a = await download(page, 'cbnd');
+        const draft = ['Title-A', '2', '3', 'credit-A'];
+        await fillDraft(page, draft);
+        const before = await snapshot(page);
+        await page.click('#apiUploadBtn');
+        await checking.started;
+        try {
+            await failNextPreparation(page, 'command');
+            await expectImportFailure(page, 'A.mid', pulseMidi(160000), 'test-command');
+            assert.deepEqual(await snapshot(page), before);
+            assert.deepEqual(await selectedFile(page), { name: 'A.mid', bytes: [...pulseMidi(4)] });
+            assert.deepEqual(await readDraft(page), draft);
+            assert.deepEqual(await download(page, 'cbnd'), a);
+        } finally {
+            checking.release();
+        }
+        await waitText(page, '#apiUploadStatus', '待审核编号 123');
+        const posts = calls.filter(c => c.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.deepEqual(Object.fromEntries(posts[0].query),
+            { name: 'Title-A.cbnd', sourceType: '2', licenseType: '3', source: 'credit-A' });
+        assert.deepEqual(posts[0].bytes, a.buffer);
+    });
+
+    test(file + ' R3-C3 在线曲目生成失败保留本地文件，随后本地生成失败保留在线分享身份', async t => {
+        const { page } = await open(t, file);
+        await importFile(page, 'local.mid');
+        const draft = ['本地曲谱', '2', '3', '本地来源'];
+        await fillDraft(page, draft);
+        const local = await snapshot(page);
+        const a = await download(page, 'cbnd');
+        await failNextPreparation(page, 'command');
+        await page.click('#latestSongs .playlist-item');
+        await page.waitForSelector('.toast.t-error');
+        assert.deepEqual(await snapshot(page), local);
+        assert.deepEqual(await readDraft(page), draft);
+        assert.deepEqual(await download(page, 'cbnd'), a);
+        assert.ok(await page.isVisible('#apiUploadBox'));
+        await page.click('#latestSongs .playlist-item');
+        await page.waitForSelector('#playBtn.running');
+        await page.click('#stopBtn');
+        const online = await snapshot(page);
+        const b = await download(page, 'cbnd');
+        await failNextPreparation(page, 'command');
+        await expectImportFailure(page, 'bad.mid', midi(65), 'test-command');
+        assert.deepEqual(await snapshot(page), online);
+        assert.equal(await selectedFile(page), null);
+        assert.ok(await page.isHidden('#apiUploadBox'));
+        assert.deepEqual(await download(page, 'cbnd'), b);
+        await page.click('#shareBtn');
+        assert.equal(await page.evaluate(() => observed.copied), 'https://c.zero0.asia/?shareid=42');
     });
 
     test(file + ' 旧下载晚于本地导入完成时，不能切回在线曲谱或自动播放', async t => {

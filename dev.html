@@ -1278,15 +1278,12 @@ function processMidi(arrayBuffer,enableSnap){
     var result=parseMIDI(arrayBuffer,enableSnap);
     result.timePerTick=50;
     result.songName=result.songName||t("d89f");
-    currentNotes=result.notes;
-    currentSongName=result.songName;
-    currentLoop=null;
     var octaveShift=parseInt(document.getElementById('octaveShift').value);
     var mode=document.querySelector('input[name="soundMode"]:checked').value;
     var isHarpOrCustom=(mode==='harp'||mode==='custom');
     var customSoundKey=null;
     if(mode==='custom')customSoundKey=sanitizeCustomSound(document.getElementById('customSoundInput').value);
-    renderResults(result.notes,result.songLength,currentSongName,octaveShift,isHarpOrCustom,result.timePerTick,customSoundKey);
+    renderResults(result.notes,result.songLength,result.songName,octaveShift,isHarpOrCustom,result.timePerTick,customSoundKey,null);
 }
 // B.4 MIDI 优化选项监听
 document.getElementById('enableSnap').addEventListener('change',function(){
@@ -1676,14 +1673,14 @@ async function playNoteSynthesizer(note){
 }
 // F.3 预览索引与高亮
 function buildPreviewIndexes(notes,chainCmds){
-    previewNotesByTick=new Map();
+    const previewNotesByTick=new Map();
     for(let i=0;i<notes.length;i++){
         const n=notes[i];
         let arr=previewNotesByTick.get(n.tick);
         if(!arr){arr=[];previewNotesByTick.set(n.tick,arr);}
         arr.push(n);
     }
-    chainCmdByTick=new Map();
+    const chainCmdByTick=new Map();
     if(chainCmds){
         for(let i=0;i<chainCmds.length;i++){
             const ticks=chainCmds[i].ticks;
@@ -1695,6 +1692,7 @@ function buildPreviewIndexes(notes,chainCmds){
             }
         }
     }
+    return {previewNotesByTick,chainCmdByTick};
 }
 function playNoteAtTick(tick){
     const arr=previewNotesByTick.get(tick);
@@ -1859,8 +1857,8 @@ function performTick(){
     }
     scheduleNextTick();
 }
-function previewLoopActive(){
-    return !!(currentLoop&&currentLoop.enabled&&currentLoop.startTick>=0&&currentLoop.startTick<previewSongLength);
+function previewLoopActive(loop=currentLoop,length=previewSongLength){
+    return !!(loop&&loop.enabled&&loop.startTick>=0&&loop.startTick<length);
 }
 function resumePreviewLoopAtEnd(){
     if(!previewLoopActive())return false;
@@ -2026,9 +2024,9 @@ function buildScoreboardDat(objectiveName){
     return new Uint8Array(out);
 }
 let currentLoop=null;
-function buildLoopEntry(name){
-    if(!currentLoop||!currentLoop.enabled)return null;
-    const songLength=currentLoop.songLength|0,start=currentLoop.startTick|0;
+function buildLoopEntry(name,loop=currentLoop){
+    if(!loop||!loop.enabled)return null;
+    const songLength=loop.songLength|0,start=loop.startTick|0;
     if(!(songLength>0)||start<0||start>=songLength)return null;
     const threshold=songLength+1;
     return{
@@ -2047,11 +2045,11 @@ function buildLoopEntry(name){
         loopStart:start,
         loopEnd:songLength-1,
         loopThreshold:threshold,
-        totalLoops:currentLoop.totalLoops|0
+        totalLoops:loop.totalLoops|0
     };
 }
 // H.1 生成循环与连锁指令
-function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVelocity){
+function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVelocity,loop=currentLoop){
     const {name:sbName,cycleCmd}=getScoreboardCommands();
     const sbTargets=v=>'@a[scores={'+sbName+'='+v+'}]';
     let chainCmds=[];
@@ -2113,22 +2111,26 @@ function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVeloc
         return a.instrument-b.instrument;
     });
     chainCmds.forEach((cmd,i)=>cmd.seq=i+1);
-    const loopEntry=buildLoopEntry(sbName);
+    const loopEntry=buildLoopEntry(sbName,loop);
     if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
     return{cycleCmd,chainCmds};
 }
-function buildJavaCommand(ticks,sound,pitch,volume,sbName){
-    const sorted=ticks,sbRange=(a,b)=>'@a[scores={'+sbName+'='+a+(b===undefined?'':'..'+b)+'}]';
-    if(sorted.length===1)return `execute as ${sbRange(sorted[0])} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-    const min=sorted[0],max=sorted[sorted.length-1];
-    let continuous=true;
-    for(let i=1;i<sorted.length;i++){if(sorted[i]!==sorted[i-1]+1){continuous=false;break;}}
-    if(continuous)return `execute as ${sbRange(min,max)} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+// 每次只计算新增区间和间隙的长度。保留能放进同一条指令的最长前缀。
+function buildJavaSegment(ticks,start,sound,pitch,volume,sbName,limit){
+    const prefix=`execute as @a[scores={${sbName}=${ticks[start]}`,targetEnd='}] at @s';
+    const suffix=` run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
     const gaps=[];
-    for(let i=0;i<sorted.length-1;i++){const gs=sorted[i]+1,ge=sorted[i+1]-1;if(gs<=ge)gaps.push(gs===ge?`unless score @s ${sbName} matches ${gs}`:`unless score @s ${sbName} matches ${gs}..${ge}`);}
-    return `execute as ${sbRange(min,max)} at @s ${gaps.join(' ')} run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+    let size=prefix.length+targetEnd.length+suffix.length,end=start+1;
+    for(;end<ticks.length;end++){
+        const from=ticks[end-1]+1,to=ticks[end]-1;
+        const gap=from>to?'':` unless score @s ${sbName} matches ${from}`+(from===to?'':'..'+to);
+        if(size+gap.length+2+String(ticks[end]).length>limit)break;
+        if(gap){gaps.push(gap);size+=gap.length;}
+    }
+    const range=end===start+1?'':'..'+ticks[end-1];
+    return{end,cmd:prefix+range+targetEnd+gaps.join('')+suffix};
 }
-function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity){
+function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,loop=currentLoop){
     const {name:sbName,cycleCmd}=getScoreboardCommands();
     const MAX_LEN=31520,intermediate=[];
     for(const g of groups){
@@ -2142,24 +2144,20 @@ function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity){
     const mergedMap=new Map();
     for(const g of intermediate){
         const mapKey=`${g.instrument}_${g.adjustedKey}_${g.volumeScale.toFixed(3)}`;
-        if(!mergedMap.has(mapKey))mergedMap.set(mapKey,{instrument:g.instrument,key:g.adjustedKey,ticks:[],volumeScale:g.volumeScale});
-        mergedMap.get(mapKey).ticks.push(...g.ticks);
+        if(!mergedMap.has(mapKey))mergedMap.set(mapKey,{instrument:g.instrument,key:g.adjustedKey,ticks:new Set(),volumeScale:g.volumeScale});
+        const ticks=mergedMap.get(mapKey).ticks;
+        for(const tick of g.ticks)ticks.add(tick);
     }
     const chainCmds=[];
     for(const data of mergedMap.values()){
-        const uniqueTicks=[...new Set(data.ticks)].sort((a,b)=>a-b);
+        const uniqueTicks=[...data.ticks].sort((a,b)=>a-b);
         const soundName=JAVA_SOUND_MAP[data.instrument]||'harp',sound=`minecraft:block.note_block.${soundName}`,pitch=Math.pow(2,(data.key-54)/12).toFixed(6),volume=data.volumeScale.toFixed(2);
         let i=0;
         while(i<uniqueTicks.length){
-            let j=i,bestJ=i;
-            while(j<uniqueTicks.length){
-                const seg=uniqueTicks.slice(i,j+1),cmd=buildJavaCommand(seg,sound,pitch,volume,sbName);
-                if(cmd.length>MAX_LEN&&j>i)break;
-                bestJ=j;j++;
-            }
-            const segTicks=uniqueTicks.slice(i,bestJ+1),cmd=buildJavaCommand(segTicks,sound,pitch,volume,sbName);
+            const {end,cmd}=buildJavaSegment(uniqueTicks,i,sound,pitch,volume,sbName,MAX_LEN);
+            const segTicks=uniqueTicks.slice(i,end);
             chainCmds.push({seq:0,noteName:getNoteName(data.key),shiftedNoteName:getNoteName(data.key),instrument:data.instrument,instrumentName:soundName,key:data.key,pitch:pitch,sound:sound,ticks:segTicks,tickCount:segTicks.length,cmd:cmd});
-            i=bestJ+1;
+            i=end;
         }
     }
     chainCmds.sort((a,b)=>{
@@ -2170,7 +2168,7 @@ function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity){
         return a.instrument-b.instrument;
     });
     chainCmds.forEach((c,i)=>c.seq=i+1);
-    const loopEntry=buildLoopEntry(sbName);
+    const loopEntry=buildLoopEntry(sbName,loop);
     if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
     return{cycleCmd,chainCmds};
 }
@@ -2187,12 +2185,12 @@ function renderChainListChunked(chainCmds){
         }
         return;
     }
-    const token=++chainRenderToken;
-    listEl.innerHTML='';
+    const token=chainRenderToken+1;
     const CHUNK=200;
     let i=0;
     (function next(){
-        if(token!==chainRenderToken)return;
+        const first=i===0;
+        if(!first&&token!==chainRenderToken)return;
         const frag=document.createDocumentFragment();
         const end=Math.min(i+CHUNK,chainCmds.length);
         for(;i<end;i++){
@@ -2208,13 +2206,17 @@ function renderChainListChunked(chainCmds){
             }
             frag.appendChild(div);
         }
-        listEl.appendChild(frag);
+        // 第一批节点构造成功后才替换旧指令，并终止旧列表的后续绘制。
+        if(first){
+            listEl.replaceChildren(frag);
+            chainRenderToken=token;
+        }else listEl.appendChild(frag);
         if(i<chainCmds.length)requestAnimationFrame(next);
     })();
 }
-function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTick,customSoundKey){
+// 生成指令、索引和统计时只使用候选曲谱。任何一步失败都不触碰正在试听的曲谱。
+function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTick,customSoundKey,loop=currentLoop,fileName=originalFileName){
     if(!notes||notes.length===0)return false;
-    wavProgressReset();
     const platform=document.querySelector('input[name="targetPlatform"]:checked').value,displayOctaveShift=octaveShift;
     let renderNotes=notes,effectiveOctaveShift=octaveShift;
     if(platform==='java'){
@@ -2224,35 +2226,46 @@ function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTic
     const groups=groupNotesByInstrumentAndPitch(renderNotes),effectiveCustomKey=(harpOnly&&customSoundKey&&customSoundKey.trim()!=='')?customSoundKey.trim():null;
     const enableVelocityEl=document.getElementById('enableVelocity'),enableVelocity=!!(enableVelocityEl&&enableVelocityEl.checked);
     let cycleCmd,chainCmds;
-    if(platform==='java')({cycleCmd,chainCmds}=generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity));
-    else({cycleCmd,chainCmds}=generateCommands(groups,effectiveOctaveShift,harpOnly,effectiveCustomKey,enableVelocity));
-    document.querySelector('#cycleCmd pre').textContent=cycleCmd;
-    lastChainCmds=chainCmds;
-    buildPreviewIndexes(renderNotes,chainCmds);
-    if(chainCmds.length===0)document.getElementById('chainList').innerHTML='<div class="cmd-block">'+t("fce7")+'</div>';
-    else renderChainListChunked(chainCmds);
-    previewNotes=renderNotes;
-    previewSongLength=songLength;
-    previewHarpOnly=harpOnly;
-    previewCurrentTick=0;
-    if(timePerTick!==undefined)previewTimePerTick=timePerTick;
-    else previewTimePerTick=50;
+    if(platform==='java')({cycleCmd,chainCmds}=generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity,loop));
+    else({cycleCmd,chainCmds}=generateCommands(groups,effectiveOctaveShift,harpOnly,effectiveCustomKey,enableVelocity,loop));
+    const indexes=buildPreviewIndexes(renderNotes,chainCmds);
+    const durationSec=(songLength/20).toFixed(1),uniqueInstruments=[...new Set(renderNotes.map(n=>n.instrument))],instrumentNames=uniqueInstruments.map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
+    const platformTag=platform==='java'?t("7009"):t("dc3e"),octaveNote=platform==='java'?t("bdf5"):'';
+    const groupCount=chainCmds.filter(c=>!c.isLoop).length,loopTag=previewLoopActive(loop,songLength)?t("ef33",{tick:loop.startTick}):'';
+    const stats=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${songName||''} | ${t("0cee",{n:renderNotes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:displayOctaveShift})}${octaveNote}${loopTag}</span>`;
+    ensureAudioChain();
+    // 瀑布图、导出向导和复制面板会同步读取当前视图。保留旧引用，绘制异常时恢复，
+    // 不复制大数组，也不提前停止播放或发布换曲事件。
+    const cycleEl=document.querySelector('#cycleCmd pre'),statsEl=document.getElementById('stats');
+    const previous={cycleCmd:cycleEl.textContent,stats:statsEl.innerHTML,currentNotes,currentSongName,currentLoop,originalFileName,lastChainCmds,
+        previewNotes,previewSongLength,previewHarpOnly,previewTimePerTick,previewCurrentTick,
+        previewNotesByTick,chainCmdByTick,cachedOctaveShift,importSeq,importCopiedSet};
+    function show(view){
+        ({currentNotes,currentSongName,currentLoop,originalFileName,lastChainCmds,
+            previewNotes,previewSongLength,previewHarpOnly,previewTimePerTick,previewCurrentTick,
+            previewNotesByTick,chainCmdByTick,cachedOctaveShift,importSeq,importCopiedSet}=view);
+        if(typeof initWaterfall==='function')initWaterfall(previewNotes,previewSongLength,previewNotesByTick);
+        wizRender();
+        if(typeof drawImportCanvas==='function')drawImportCanvas();
+        if(typeof updateImportNav==='function')updateImportNav();
+        cycleEl.textContent=view.cycleCmd;
+        statsEl.innerHTML=view.stats;
+    }
+    try{
+        show({cycleCmd,stats,currentNotes:notes,currentSongName:songName,currentLoop:loop,originalFileName:fileName,lastChainCmds:chainCmds,
+            previewNotes:renderNotes,previewSongLength:songLength,previewHarpOnly:harpOnly,previewTimePerTick:timePerTick??50,
+            previewCurrentTick:0,...indexes,cachedOctaveShift:effectiveOctaveShift,importSeq:0,importCopiedSet:new Set()});
+        wavProgressReset();
+        if(chainCmds.length)renderChainListChunked(chainCmds);
+        else document.getElementById('chainList').innerHTML='<div class="cmd-block">'+t("fce7")+'</div>';
+    }catch(error){
+        try{show(previous);}catch(restoreError){console.error(restoreError);}
+        throw error;
+    }
     document.getElementById('playBtn').disabled=false;
     document.getElementById('stopBtn').disabled=true;
     document.getElementById('tickDisplay').innerText=`Tick: 0 / ${songLength}`;
     document.getElementById('progressFill').style.width='0%';
-    const durationSec=(songLength/20).toFixed(1),uniqueInstruments=[...new Set(renderNotes.map(n=>n.instrument))],instrumentNames=uniqueInstruments.map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
-    cachedOctaveShift=effectiveOctaveShift;
-    const platformTag=platform==='java'?t("7009"):t("dc3e"),octaveNote=platform==='java'?t("bdf5"):'';
-    const groupCount=chainCmds.filter(c=>!c.isLoop).length,loopTag=previewLoopActive()?t("ef33",{tick:currentLoop.startTick}):'';
-    document.getElementById('stats').innerHTML=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${songName||''} | ${t("0cee",{n:renderNotes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:displayOctaveShift})}${octaveNote}${loopTag}</span>`;
-    ensureAudioChain();
-    if(typeof initWaterfall==='function'){initWaterfall(renderNotes,songLength);requestWaterfallDraw();}
-    wizRender();
-    importSeq=0;
-    importCopiedSet.clear();
-    if(typeof drawImportCanvas==='function')drawImportCanvas();
-    if(typeof updateImportNav==='function')updateImportNav();
     return true;
 }
 // I 文件处理
@@ -2313,21 +2326,19 @@ function parseMusicBuffer(arrayBuffer,fileType){
     return result;
 }
 function applyMusicFile(arrayBuffer,fileType,fileName,result,songId=''){
-    if(isPlaying)stopPreview();
-    currentFileArrayBuffer=arrayBuffer;
-    currentFileType=fileType;
-    originalFileName=stripFileExt(fileName)||'song';
-    currentSongId=songId;
-    currentFileOrigin=songId?'online':'local';
-    currentNotes=result.notes;
-    currentSongName=result.songName||'';
-    currentSongAuthor=result.songAuthor||'';
-    currentLoop=(result.loop&&result.loop.enabled)?{enabled:true,startTick:result.loop.startTick|0,totalLoops:result.loop.totalLoops|0,songLength:result.songLength|0}:null;
-    document.getElementById('enableSnap').disabled=fileType!=='midi';
+    const loop=(result.loop&&result.loop.enabled)?{enabled:true,startTick:result.loop.startTick|0,totalLoops:result.loop.totalLoops|0,songLength:result.songLength|0}:null;
     const octaveShift=parseInt(document.getElementById('octaveShift').value);
     const mode=document.querySelector('input[name="soundMode"]:checked').value;
     const customSoundKey=mode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null;
-    renderResults(currentNotes,result.songLength,currentSongName,octaveShift,mode==='harp'||mode==='custom',result.timePerTick,customSoundKey);
+    const name=stripFileExt(fileName)||'song';
+    if(!renderResults(result.notes,result.songLength,result.songName||'',octaveShift,mode==='harp'||mode==='custom',result.timePerTick,customSoundKey,loop,name))throw new Error(t("08f4"));
+    currentFileArrayBuffer=arrayBuffer;
+    currentFileType=fileType;
+    currentSongId=songId;
+    currentFileOrigin=songId?'online':'local';
+    currentSongAuthor=result.songAuthor||'';
+    if(isPlaying)stopPreview();
+    document.getElementById('enableSnap').disabled=fileType!=='midi';
     const files=document.getElementById('fileInput').files;
     confirmedFileSelection=songId?null:{files,file:files[0],name:fileName};
     restoreFileInput();
@@ -2558,22 +2569,15 @@ let waterfallCtx=null,waterfallCanvas=null,waterfallWidth=0,waterfallHeight=WF_B
 const LOW_PERF_DROP_THRESHOLD=5;
 const LOW_PERF_CHECK_INTERVAL=1000;
 // L.2 初始化瀑布图
-function initWaterfall(notes,songLength){
+function initWaterfall(notes,songLength,buckets=new Map()){
     const canvas=document.getElementById('waterfallCanvas');
     if(!canvas)return;
     waterfallCanvas=canvas;
     waterfallCtx=canvas.getContext('2d');
     waterfallHeight=WF_BASE_HEIGHT;
     waterfallAllNotes=notes||[];
-    waterfallBuckets=new Map();
-    if(waterfallAllNotes.length>0){
-        for(let i=0;i<waterfallAllNotes.length;i++){
-            const n=waterfallAllNotes[i];
-            let arr=waterfallBuckets.get(n.tick);
-            if(!arr){arr=[];waterfallBuckets.set(n.tick,arr);}
-            arr.push(n);
-        }
-    }
+    // 与试听共用只读的按刻索引，避免在切换曲谱时再分配一整份。
+    waterfallBuckets=buckets;
     if(waterfallAllNotes.length>0){
         let minKey=Infinity,maxKey=-Infinity;
         for(const n of waterfallAllNotes){if(n.key<minKey)minKey=n.key;if(n.key>maxKey)maxKey=n.key;}
@@ -3162,11 +3166,23 @@ async function loadOnlineSong(id,displayName,shared=false,load=beginFileLoad()){
         if(load!==activeFileLoad)return false;
         const result=parseMusicBuffer(buffer,'cbnd');
         const name=String((meta&&meta.name)||displayName||'').trim()||('song-'+id);
-        shareParamsImported=false;
-        if(shared){
-            try{applyShareParams();}catch(_){}
+        // 分享参数参与指令计算，失败时连同自定义音色输入和试听移调一起恢复。
+        const previous=shared?{
+            params:currentShareParams(),shift:cachedOctaveShift,custom:document.getElementById('customSoundInput').value
+        }:null;
+        let applied=false;
+        try{
+            if(shared)applied=applyShareParams();
+            applyMusicFile(buffer,'cbnd',name.split('/').pop().split('\\').pop(),result,String(id));
+        }catch(error){
+            if(shared){
+                applyShareParamsObj(previous.params);
+                document.getElementById('customSoundInput').value=previous.custom;
+                cachedOctaveShift=previous.shift;
+            }
+            throw error;
         }
-        applyMusicFile(buffer,'cbnd',name.split('/').pop().split('\\').pop(),result,String(id));
+        shareParamsImported=applied;
         if(shared){
             pendingShareSong={meta,songId:id};
             maybeOpenPendingShare();
@@ -3323,7 +3339,7 @@ function applyShareParams(){
     let applied=false;
     if(q.has('pmt')){
         const obj=decodeShareParams(q.get('pmt'));
-        if(obj){applied=applyShareParamsObj(obj);shareParamsImported=applied;}
+        if(obj)applied=applyShareParamsObj(obj);
     }
     return applied;
 }
@@ -6585,12 +6601,16 @@ async function loadPlaylist(){
     }
 }
 // W.3 导入成功通知和投稿区
+let apiDraftFile=null;
 function apiOnFileLoaded(event){
     pendingShareSong=null;
+    apiDraftFile=null;
     const name=event.detail.name;
     document.getElementById('apiUploadName').value=/^\d+$/.test(name)?'':name;
     document.getElementById('apiUploadStatus').textContent='';
     apiResetRights();
+    // 只在旧的来源和许可已清除后，才允许对新文件投稿。
+    if(event.detail.origin==='local')apiDraftFile=currentFileArrayBuffer;
     apiUpdateUploadBox();
 }
 function apiUpdateUploadBox(){
@@ -6708,7 +6728,7 @@ function apiUploadTitle(value){
 }
 async function apiUploadCurrentSong(){
     const btn=document.getElementById('apiUploadBtn');
-    if(btn.disabled||currentFileOrigin!=='local'||!currentNotes.length)return;
+    if(btn.disabled||currentFileOrigin!=='local'||!currentNotes.length||apiDraftFile!==currentFileArrayBuffer)return;
     const file=currentFileArrayBuffer;
     const draft=apiReadUploadDraft();
     const statusEl=document.getElementById('apiUploadStatus');
