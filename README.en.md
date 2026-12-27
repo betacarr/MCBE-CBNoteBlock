@@ -188,6 +188,12 @@ After a local file parses successfully, an **Upload to library** panel appears (
 - **Waterfall** – Canvas rendering bucketed by tick, playhead highlighted, low-power mode on frame loss.
 - **i18n** – English source strings are compiled into 4-hex short keys (with an English table kept inside the dictionary) so the same sentence is not duplicated across code and dictionary.
 
+### Source and offline builds
+
+Download only `index.html` for offline use. For development, keep `dev.html` and `core.js` together. With Node.js 20 or later, run `npm ci`, `npm run build` and `npm test` to rebuild and verify the single-file release. The core tests run without a browser or npm packages via `node --test tests/core.test.mjs`.
+
+See the [core interfaces and migration notes](docs/core.md) and [regression tests and benchmarks](tests/README.md) in Chinese.
+
 ### Browser requirements
 
 - Recent Chrome / Edge / Firefox (`CompressionStream` is required for `.mcworld` export).

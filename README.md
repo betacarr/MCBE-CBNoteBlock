@@ -194,6 +194,12 @@
 - **瀑布图** – Canvas 实时绘制，按 tick 分桶，当前播放位置高亮；掉帧时切低性能模式。
 - **多语言** – 英文原文作为键，构建时压缩成 4 位短键（字典内同时保留英文表），避免同一句英文在代码与字典里重复占体积。
 
+### 源码与离线发布
+
+直接使用时只需下载 `index.html`。修改源码时把 `dev.html` 和 `core.js` 放在同一目录。使用 Node.js 20+ 执行 `npm ci`、`npm run build` 和 `npm test`，即可重新生成并验证单文件发布页。仅测试计算逻辑可直接运行 `node --test tests/core.test.mjs`。
+
+详见[核心接口与迁移说明](docs/core.md)和[回归测试与性能对照](tests/README.md)。
+
 ### 浏览器要求
 
 - Chrome / Edge / Firefox 较新版本（需 `CompressionStream`，用于 `.mcworld` 导出）。
