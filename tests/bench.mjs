@@ -68,8 +68,8 @@ async function countCalls(page,file) {
 }
 
 async function measure(session,file,size) {
-    // 相对路径指向从 Git 解出的页面，绝对路径指向当前工作区。
-    const pages=[await session.page(file),await session.page(resolve(file))];
+    // 历史页使用原版控件。当前工作区的同类入口位于 classic/。
+    const pages=[await session.page(file),await session.page(resolve('classic',file))];
     try {
         for(const page of pages)await prepare(page,size);
         const results={};
