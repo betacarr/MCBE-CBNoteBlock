@@ -405,7 +405,208 @@ const PERCUSSION_INSTRUMENTS=[2,3,4];
 const JAVA_SOUND_MAP={0:"harp",1:"bass",2:"basedrum",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"};
 const JAVA_KEY_MIN=42;
 const JAVA_KEY_MAX=66;
-function getSoundFileName(instrumentId,harpOnly){return(harpOnly&&!PERCUSSION_INSTRUMENTS.includes(instrumentId))?"harp":(INSTRUMENT_SOUND_MAP[instrumentId]||"harp");}
+function getSoundFileName(instrumentId,harpOnly){return INSTRUMENT_SOUND_MAP[effectiveInstrument(instrumentId,harpOnly)]||"harp";}
+
+// G.1 音高与音符名
+function keyToPitch(key,octaveShift){let shiftedKey=key+(octaveShift*12);return Math.pow(2,(shiftedKey-54)/12).toFixed(6);}
+function getNoteName(key){
+    const names=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+    if(key<0){const noteIndex=((key%12)+12)%12;return names[noteIndex];}
+    return names[key%12]+Math.floor(key/12);
+}
+function getShiftedNoteName(key,octaveShift){return getNoteName(key+octaveShift*12);}
+// G.2 按乐器与音高分组
+function groupNotesByInstrumentAndPitch(notes){
+    const map=new Map();
+    for(const note of notes){
+        const key=`${note.instrument}_${note.key}`;
+        if(!map.has(key))map.set(key,{instrument:note.instrument,key:note.key,entries:[]});
+        map.get(key).entries.push({tick:note.tick,velocity:note.velocity||100});
+    }
+    const result=[];
+    for(const data of map.values()){
+        const seen=new Set(),uniqEntries=[];
+        for(const e of data.entries){const k=`${e.tick}_${e.velocity}`;if(!seen.has(k)){seen.add(k);uniqEntries.push(e);}}
+        uniqEntries.sort((a,b)=>a.tick-b.tick);
+        const uniqueTicks=[...new Set(uniqEntries.map(e=>e.tick))];
+        result.push({instrument:data.instrument,key:data.key,entries:uniqEntries,ticks:uniqueTicks,noteName:getNoteName(data.key),tickCount:uniqueTicks.length});
+    }
+    return result.sort((a,b)=>a.instrument-b.instrument||a.key-b.key);
+}
+function splitGroupByVelocity(group,enableVelocity){
+    if(!enableVelocity)return[{instrument:group.instrument,key:group.key,ticks:group.ticks,volumeScale:1.0}];
+    const buckets=new Map();
+    for(const e of group.entries){
+        const v=Math.max(1,Math.min(127,e.velocity||100)),bucket=Math.max(1,Math.min(8,Math.round(v/16)));
+        if(!buckets.has(bucket))buckets.set(bucket,{ticks:[],scale:bucket/8,seen:new Set()});
+        const b=buckets.get(bucket);
+        if(!b.seen.has(e.tick)){b.seen.add(e.tick);b.ticks.push(e.tick);}
+    }
+    const out=[];
+    for(const data of buckets.values()){data.ticks.sort((a,b)=>a-b);out.push({instrument:group.instrument,key:group.key,ticks:data.ticks,volumeScale:data.scale});}
+    return out;
+}
+function sanitizeScoreboardName(value){
+    const v=String(value==null?'':value).trim().replace(/[^A-Za-z0-9_.+-]/g,'').substring(0,16);
+    return v||'t';
+}
+function sanitizeCustomSound(value){return value.replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
+function scoreboardCommands(value){
+    const name=sanitizeScoreboardName(value);
+    return {
+        name,
+        resetCmd:'scoreboard players set @a '+name+' 0',
+        cycleCmd:'scoreboard players add @a '+name+' 1'
+    };
+}
+function buildLoopEntry(name,loop){
+    if(!loop||!loop.enabled)return null;
+    const songLength=loop.songLength|0,start=loop.startTick|0;
+    if(!(songLength>0)||start<0||start>=songLength)return null;
+    const threshold=songLength+1;
+    return{
+        seq:0,
+        noteName:'Loop',
+        shiftedNoteName:'Loop',
+        instrument:-1,
+        instrumentName:'NBS loop',
+        key:-1,
+        pitch:'-',
+        sound:'',
+        ticks:[],
+        tickCount:0,
+        cmd:'scoreboard players set @a[scores={'+name+'='+threshold+'..}] '+name+' '+start,
+        isLoop:true,
+        loopStart:start,
+        loopEnd:songLength-1,
+        loopThreshold:threshold,
+        totalLoops:loop.totalLoops|0
+    };
+}
+
+// 匹配音色与力度后，同一乐器、音高、音量的触发点只发声一次。
+// Java 旧入口也接受未移调的分组，故保留 javaShift 参数。
+function effectiveInstrument(instrument,harpOnly){
+    return harpOnly&&!PERCUSSION_INSTRUMENTS.includes(instrument)?0:instrument;
+}
+function commandGroups(groups,harpOnly,enableVelocity,javaShift=null){
+    const merged=new Map();
+    for(const group of groups){
+        const instrument=effectiveInstrument(group.instrument,harpOnly);
+        const key=javaShift===null?group.key:foldKeyIntoRange(group.key+javaShift*12,JAVA_KEY_MIN,JAVA_KEY_MAX);
+        for(const part of splitGroupByVelocity(group,enableVelocity)){
+            const id=instrument+'_'+key+'_'+part.volumeScale;
+            if(!merged.has(id))merged.set(id,{instrument,key,volumeScale:part.volumeScale,ticks:new Set()});
+            const ticks=merged.get(id).ticks;
+            for(const tick of part.ticks)ticks.add(tick);
+        }
+    }
+    return Array.from(merged.values(),g=>({...g,ticks:[...g.ticks].sort((a,b)=>a-b)}));
+}
+
+function finishCommands(chainCmds,scoreboard,loop){
+    chainCmds.sort((a,b)=>{
+        if(a.instrument===b.instrument)return a.key-b.key;
+        const aP=PERCUSSION_INSTRUMENTS.includes(a.instrument),bP=PERCUSSION_INSTRUMENTS.includes(b.instrument);
+        if(aP&&!bP)return 1;
+        if(!aP&&bP)return -1;
+        return a.instrument-b.instrument;
+    });
+    chainCmds.forEach((cmd,i)=>cmd.seq=i+1);
+    const loopEntry=buildLoopEntry(scoreboard.name,loop);
+    if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
+    return{...scoreboard,chainCmds};
+}
+// H.1 生成循环与连锁指令
+function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVelocity,options={}){
+    const scoreboard=scoreboardCommands(options.scoreboardName);
+    const sbName=scoreboard.name;
+    const sbTargets=v=>'@a[scores={'+sbName+'='+v+'}]';
+    const chainCmds=[];
+    const custom=harpOnly&&customSoundKey?sanitizeCustomSound(customSoundKey):'';
+    for(const sg of commandGroups(groups,harpOnly,enableVelocity)){
+        const isCustomSound=custom&&!PERCUSSION_INSTRUMENTS.includes(sg.instrument);
+        const sound=isCustomSound?custom:'note.'+getSoundFileName(sg.instrument,false);
+        const pitch=keyToPitch(sg.key,octaveShift);
+        const volume=parseFloat(sg.volumeScale.toFixed(2)).toString(),pitchStr=parseFloat(pitch).toString();
+        const instrName=isCustomSound?sound:getSoundFileName(sg.instrument,false);
+        const shifted=sg.ticks.map(t=>t+1);
+        let cmd;
+        if(shifted.length===1)cmd=`execute as ${sbTargets(shifted[0])} at @s run playsound ${sound} @s ~ ~ ~ ${volume} ${pitchStr}`;
+        else{
+            const ranges=[];
+            for(let i=0;i<shifted.length;){
+                const start=shifted[i++];
+                let end=start;
+                while(i<shifted.length&&shifted[i]===end+1)end=shifted[i++];
+                ranges.push(`${sbName}=!${start}`+(start===end?'':'..'+end));
+            }
+            cmd=`execute as ${sbTargets('-1..')} at @s unless entity @s[scores={${ranges.join(',')}}] run playsound ${sound} @s ~ ~ ~ ${volume} ${pitchStr}`;
+        }
+        chainCmds.push({seq:0,noteName:getNoteName(sg.key),shiftedNoteName:getShiftedNoteName(sg.key,octaveShift),instrument:sg.instrument,instrumentName:instrName,key:sg.key,pitch:pitch,sound:sound,ticks:sg.ticks,tickCount:sg.ticks.length,cmd:cmd});
+    }
+    return finishCommands(chainCmds,scoreboard,options.loop);
+}
+function buildJavaCommand(ticks,sound,pitch,volume,sbName){
+    const sorted=ticks,sbRange=(a,b)=>'@a[scores={'+sbName+'='+a+(b===undefined?'':'..'+b)+'}]';
+    if(sorted.length===1)return `execute as ${sbRange(sorted[0])} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+    const min=sorted[0],max=sorted[sorted.length-1];
+    let continuous=true;
+    for(let i=1;i<sorted.length;i++){if(sorted[i]!==sorted[i-1]+1){continuous=false;break;}}
+    if(continuous)return `execute as ${sbRange(min,max)} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+    const gaps=[];
+    for(let i=0;i<sorted.length-1;i++){const gs=sorted[i]+1,ge=sorted[i+1]-1;if(gs<=ge)gaps.push(gs===ge?`unless score @s ${sbName} matches ${gs}`:`unless score @s ${sbName} matches ${gs}..${ge}`);}
+    return `execute as ${sbRange(min,max)} at @s ${gaps.join(' ')} run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+}
+function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,options={}){
+    const scoreboard=scoreboardCommands(options.scoreboardName);
+    const sbName=scoreboard.name;
+    const MAX_LEN=31520;
+    const chainCmds=[];
+    for(const data of commandGroups(groups,harpOnly,enableVelocity,octaveShift)){
+        const uniqueTicks=data.ticks;
+        const soundName=JAVA_SOUND_MAP[data.instrument]||'harp',sound=`minecraft:block.note_block.${soundName}`,pitch=keyToPitch(data.key,0),volume=data.volumeScale.toFixed(2);
+        let i=0;
+        while(i<uniqueTicks.length){
+            let j=i,bestJ=i;
+            while(j<uniqueTicks.length){
+                const seg=uniqueTicks.slice(i,j+1),cmd=buildJavaCommand(seg,sound,pitch,volume,sbName);
+                if(cmd.length>MAX_LEN&&j>i)break;
+                bestJ=j;j++;
+            }
+            const segTicks=uniqueTicks.slice(i,bestJ+1),cmd=buildJavaCommand(segTicks,sound,pitch,volume,sbName);
+            chainCmds.push({seq:0,noteName:getNoteName(data.key),shiftedNoteName:getNoteName(data.key),instrument:data.instrument,instrumentName:soundName,key:data.key,pitch:pitch,sound:sound,ticks:segTicks,tickCount:segTicks.length,cmd:cmd});
+            i=bestJ+1;
+        }
+    }
+    return finishCommands(chainCmds,scoreboard,options.loop);
+}
+
+// 同一份预处理结果可以直接用于试听、瀑布图和多次指令生成。
+// 基岩版保留音高，移调通过 pitch 体现。Java 版先折入音域，再按折叠后的音高分组。
+function prepareNotes(notes,{platform='bedrock',octaveShift=0}={}){
+    const java=platform==='java';
+    const previewNotes=java?notes.map(n=>({
+        tick:n.tick,instrument:n.instrument,
+        key:foldKeyIntoRange(n.key+octaveShift*12,JAVA_KEY_MIN,JAVA_KEY_MAX),
+        velocity:n.velocity,panning:n.panning,pitch:n.pitch
+    })):notes;
+    return {
+        platform,previewNotes,effectiveOctaveShift:java?0:octaveShift,
+        groups:groupNotesByInstrumentAndPitch(previewNotes)
+    };
+}
+function compilePrepared(prepared,options={}){
+    const {platform,groups,effectiveOctaveShift}=prepared;
+    const {soundMode='multi',customSoundKey,enableVelocity=false}=options;
+    const harpOnly=soundMode==='harp'||soundMode==='custom';
+    if(platform==='java')return generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity,options);
+    return generateCommands(groups,effectiveOctaveShift,harpOnly,soundMode==='custom'?customSoundKey:null,enableVelocity,options);
+}
+function compileScore(notes,options={}){
+    const prepared=prepareNotes(notes,options);
+    return {prepared,...compilePrepared(prepared,options)};
+}
 
 // N.1 CBND 乐器顺序
 const CBND_INSTRUMENT_ORDER=['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling'];
@@ -642,6 +843,8 @@ function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,h
 }
 
 var CBNoteCore=Object.freeze({
-    parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile
+    parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
+    prepareNotes,compilePrepared,compileScore,scoreboardCommands,
+    groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;

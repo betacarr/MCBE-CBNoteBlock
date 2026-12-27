@@ -1,0 +1,79 @@
+// 与本地 Git 中的旧开发页逐项比较，避免只断言自洽的往返结果。
+import assert from 'node:assert/strict';
+import core from '../core.js';
+import { startBrowser } from './browser.mjs';
+import { loop, noteSet } from './fixtures.mjs';
+
+const notes = [
+    ...noteSet, ...noteSet, // 重复、同刻异力度、跨八度、打击乐、未知乐器
+    ...[-12,0,42,54,66,78,127,128].flatMap((key,i) => [
+        {key,tick:i*2,instrument:i,velocity:(i+1)*14},
+        {key,tick:i*2,instrument:15,velocity:127},
+        {key,tick:i*2+1,instrument:i,velocity:0}
+    ]),
+    {tick:2,key:54,instrument:18,velocity:32}
+];
+
+const cases = [];
+for (const octaveShift of [-4,-1,0,1,4])
+for (const soundMode of ['multi','harp','custom'])
+for (const enableVelocity of [false,true])
+for (const scoreboardName of ['t','abcdefghijklmnop'])
+for (const marker of [null,loop]) {
+    cases.push({ octaveShift,soundMode,customSoundKey:'note.pling',enableVelocity,scoreboardName,loop:marker });
+}
+
+const base = await startBrowser(true);
+try {
+    const page = await base.page('dev.html');
+    const expected = await page.evaluate(({notes,cases}) => {
+        currentNotes=notes;
+        return cases.map(options => {
+            const input = id => document.getElementById(id);
+            input('octaveShift').value=String(options.octaveShift);
+            document.querySelector('[name="soundMode"][value="'+options.soundMode+'"]').checked=true;
+            input('customSoundInput').value=options.customSoundKey;
+            input('scoreboardName').value=options.scoreboardName;
+            input('enableVelocity').checked=options.enableVelocity;
+            currentLoop=options.loop;
+            const result={};
+            for (const platform of ['bedrock','java']) {
+                const chainCmds=generateChainCmdsForPlatform(platform);
+                result[platform]={...getScoreboardCommands(),chainCmds};
+            }
+            // 旧编码器会写回 key，使用副本以单独比较指令与文件。
+            result.bytes=[...exportToCBND(structuredClone(result.bedrock.chainCmds),20)];
+            return result;
+        });
+    },{notes,cases});
+    for (const [i,options] of cases.entries()) {
+        for (const platform of ['bedrock','java']) {
+            const {prepared,...actual}=core.compileScore(notes,{...options,platform});
+            assert.deepEqual(actual,expected[i][platform],JSON.stringify({platform,...options}));
+            if (platform==='bedrock') {
+                assert.deepEqual([...core.exportToCBND(actual.chainCmds,20,options.loop)],expected[i].bytes);
+            }
+        }
+    }
+    console.log('指令及 tick 完全一致',cases.length*2,'组，CBND 字节完全一致',cases.length,'组');
+
+    // 额外覆盖分段边界、多位数间隙、连号与稀疏 tick 混合的情况。
+    const series = [
+        Array.from({length:800},(_,i) => 2*i),
+        Array.from({length:2200},(_,i) => Math.floor(i/4)*13 + [0,1,3,7][i%4] + 98)
+    ];
+    for (const ticks of series) for (const name of ['t','abcdefghijklmno','abcdefghijklmnop']) {
+        const actual = core.compileScore(ticks.map(tick => ({tick,key:54,instrument:0})),
+            {platform:'java',scoreboardName:name}).chainCmds;
+        const expected = await page.evaluate(({ticks,name}) => {
+            document.getElementById('scoreboardName').value=name;
+            currentLoop=null;
+            return generateJavaCommands([{ticks,key:54,instrument:0}],0,false,false).chainCmds;
+        },{ticks,name});
+        assert.deepEqual(actual,expected);
+    }
+    console.log('Java 长指令逐段一致',series.length*3,'组');
+    assert.deepEqual(page.errors,[]);
+} finally {
+    await base.close();
+}

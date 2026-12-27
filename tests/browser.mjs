@@ -7,19 +7,19 @@ import { pathToFileURL } from 'node:url';
 export const baseline = process.argv.includes('--baseline');
 export const revision = 'cdf6e7704147d18b05465c076bd42a907b87d05f';
 
-export async function startBrowser() {
+export async function startBrowser(useBaseline = baseline) {
     const tmp = resolve('.test-output');
     mkdirSync(tmp, { recursive:true });
     process.env.TMPDIR = tmp;
-    const root = baseline ? mkdtempSync(tmp + '/baseline-') : process.cwd();
-    if (baseline) {
+    const root = useBaseline ? mkdtempSync(tmp + '/baseline-') : process.cwd();
+    if (useBaseline) {
         for (const name of ['dev.html','index.html']) {
             writeFileSync(resolve(root, name), execFileSync('git',['show',revision + ':' + name]));
         }
     }
     const browser = await chromium.launch(process.env.CHROME_PATH ?
         { executablePath:process.env.CHROME_PATH } : { channel:'chrome' });
-    console.log(baseline ? 'cdf6e77' : '工作区', 'Chrome', browser.version());
+    console.log(useBaseline ? 'cdf6e77' : '工作区', 'Chrome', browser.version());
     return {
         async page(name) {
             const page = await browser.newPage({ offline:true, locale:'en-US' });
@@ -39,7 +39,7 @@ export async function startBrowser() {
         },
         async close() {
             await browser.close();
-            if (baseline) rmSync(root,{recursive:true,force:true});
+            if (useBaseline) rmSync(root,{recursive:true,force:true});
         }
     };
 }

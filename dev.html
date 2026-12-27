@@ -1511,32 +1511,6 @@ function updateSpeed(){
     }else previewSpeed=newSpeed;
 }
 // G 工具函数
-// G.1 音高与音符名
-function keyToPitch(key,octaveShift){let shiftedKey=key+(octaveShift*12);return Math.pow(2,(shiftedKey-54)/12).toFixed(6);}
-function getNoteName(key){
-    const names=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-    if(key<0){const noteIndex=((key%12)+12)%12;return names[noteIndex];}
-    return names[key%12]+Math.floor(key/12);
-}
-function getShiftedNoteName(key,octaveShift){return getNoteName(key+octaveShift*12);}
-// G.2 按乐器与音高分组
-function groupNotesByInstrumentAndPitch(notes){
-    const map=new Map();
-    for(const note of notes){
-        const key=`${note.instrument}_${note.key}`;
-        if(!map.has(key))map.set(key,{instrument:note.instrument,key:note.key,ticks:[],entries:[]});
-        const g=map.get(key);g.ticks.push(note.tick);g.entries.push({tick:note.tick,velocity:note.velocity||100});
-    }
-    const result=[];
-    for(const data of map.values()){
-        const seen=new Set(),uniqEntries=[];
-        for(const e of data.entries){const k=`${e.tick}_${e.velocity}`;if(!seen.has(k)){seen.add(k);uniqEntries.push(e);}}
-        uniqEntries.sort((a,b)=>a.tick-b.tick);
-        const uniqueTicks=[...new Set(uniqEntries.map(e=>e.tick))].sort((a,b)=>a-b);
-        result.push({instrument:data.instrument,key:data.key,entries:uniqEntries,ticks:uniqueTicks,noteName:getNoteName(data.key),tickCount:uniqueTicks.length});
-    }
-    return result.sort((a,b)=>a.instrument-b.instrument||a.key-b.key);
-}
 // G.3 HTML 转义与复制
 function escapeHtml(str){return String(str).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function copyToClipboard(text,btn,block){
@@ -1566,35 +1540,13 @@ function fallbackCopy(text){
     }catch(e){return false;}
 }
 // H 指令生成与渲染
-function splitGroupByVelocity(group,enableVelocity){
-    if(!enableVelocity)return[{instrument:group.instrument,key:group.key,ticks:group.ticks,volumeScale:1.0}];
-    const buckets=new Map();
-    for(const e of group.entries){
-        const v=Math.max(1,Math.min(127,e.velocity||100)),bucket=Math.max(1,Math.min(8,Math.round(v/16)));
-        if(!buckets.has(bucket))buckets.set(bucket,{ticks:[],scale:bucket/8,seen:new Set()});
-        const b=buckets.get(bucket);
-        if(!b.seen.has(e.tick)){b.seen.add(e.tick);b.ticks.push(e.tick);}
-    }
-    const out=[];
-    for(const data of buckets.values()){data.ticks.sort((a,b)=>a-b);out.push({instrument:group.instrument,key:group.key,ticks:data.ticks,volumeScale:data.scale});}
-    return out;
-}
 // H.0 计分板设置（只影响生成的指令；.cbnd 只存音符，所以导出 cbnd 不受影响）
-function sanitizeScoreboardName(value){
-    const v=String(value==null?'':value).trim().replace(/[^A-Za-z0-9_.+-]/g,'').substring(0,16);
-    return v||'t';
-}
 function getScoreboardName(){
     const el=document.getElementById('scoreboardName');
     return sanitizeScoreboardName(el?el.value:'t');
 }
 function getScoreboardCommands(){
-    const name=getScoreboardName();
-    return {
-        name,
-        resetCmd:'scoreboard players set @a '+name+' 0',
-        cycleCmd:'scoreboard players add @a '+name+' 1'
-    };
+    return scoreboardCommands(getScoreboardName());
 }
 function refreshScoreboardExamples(){
     const {name,resetCmd,cycleCmd}=getScoreboardCommands();
@@ -1625,154 +1577,6 @@ function buildScoreboardDat(objectiveName){
     return new Uint8Array(out);
 }
 let currentLoop=null;
-function buildLoopEntry(name){
-    if(!currentLoop||!currentLoop.enabled)return null;
-    const songLength=currentLoop.songLength|0,start=currentLoop.startTick|0;
-    if(!(songLength>0)||start<0||start>=songLength)return null;
-    const threshold=songLength+1;
-    return{
-        seq:0,
-        noteName:t("6095"),
-        shiftedNoteName:t("6095"),
-        instrument:-1,
-        instrumentName:t("d2f1"),
-        key:-1,
-        pitch:'-',
-        sound:'',
-        ticks:[],
-        tickCount:0,
-        cmd:'scoreboard players set @a[scores={'+name+'='+threshold+'..}] '+name+' '+start,
-        isLoop:true,
-        loopStart:start,
-        loopEnd:songLength-1,
-        loopThreshold:threshold,
-        totalLoops:currentLoop.totalLoops|0
-    };
-}
-// H.1 生成循环与连锁指令
-function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVelocity){
-    const {name:sbName,cycleCmd}=getScoreboardCommands();
-    const sbTargets=v=>'@a[scores={'+sbName+'='+v+'}]';
-    let chainCmds=[];
-    function pushCmds(sg,sound,pitch,isCustomSound){
-        const isPerc=PERCUSSION_INSTRUMENTS.includes(sg.instrument),volume=parseFloat(sg.volumeScale.toFixed(2)).toString(),pitchStr=parseFloat(pitch).toString();
-        const instrName=isPerc?(INSTRUMENT_SOUND_MAP[sg.instrument]||'harp'):(isCustomSound?sound:(INSTRUMENT_SOUND_MAP[sg.instrument]||'harp'));
-        const shifted=sg.ticks.map(t=>t+1);
-        let cmd;
-        if(shifted.length===1)cmd=`execute as ${sbTargets(shifted[0])} at @s run playsound ${sound} @s ~ ~ ~ ${volume} ${pitchStr}`;
-        else{
-            const ranges=[];
-            for(let i=0;i<shifted.length;){
-                const start=shifted[i++];
-                let end=start;
-                while(i<shifted.length&&shifted[i]===end+1)end=shifted[i++];
-                ranges.push(`${sbName}=!${start}`+(start===end?'':'..'+end));
-            }
-            cmd=`execute as ${sbTargets('-1..')} at @s unless entity @s[scores={${ranges.join(',')}}] run playsound ${sound} @s ~ ~ ~ ${volume} ${pitchStr}`;
-        }
-        chainCmds.push({seq:0,noteName:getNoteName(sg.key),shiftedNoteName:getShiftedNoteName(sg.key,octaveShift),instrument:sg.instrument,instrumentName:instrName,key:sg.key,pitch:pitch,sound:sound,ticks:sg.ticks,tickCount:sg.ticks.length,cmd:cmd});
-    }
-    if(harpOnly){
-        const pitchMap=new Map();
-        for(const group of groups){
-            const isPerc=PERCUSSION_INSTRUMENTS.includes(group.instrument),effInstr=isPerc?group.instrument:0,mapKey=`${effInstr}_${group.key}`;
-            if(!pitchMap.has(mapKey))pitchMap.set(mapKey,{instrument:effInstr,key:group.key,entries:[],ticks:[],seen:new Set()});
-            const data=pitchMap.get(mapKey);
-            for(const e of group.entries){
-                data.entries.push(e);
-                if(!data.seen.has(e.tick)){data.seen.add(e.tick);data.ticks.push(e.tick);}
-            }
-        }
-        for(const data of pitchMap.values()){
-            data.ticks.sort((a,b)=>a-b);
-            const subGroups=splitGroupByVelocity({instrument:data.instrument,key:data.key,ticks:data.ticks,entries:data.entries},enableVelocity);
-            for(const sg of subGroups){
-                const isPerc=PERCUSSION_INSTRUMENTS.includes(sg.instrument);
-                let sound,isCustom=false;
-                if(isPerc)sound=`note.${INSTRUMENT_SOUND_MAP[sg.instrument]||'harp'}`;
-                else if(customSoundKey&&customSoundKey.trim()!==''){sound=customSoundKey.trim();isCustom=true;}
-                else sound='note.harp';
-                pushCmds(sg,sound,keyToPitch(sg.key,octaveShift),isCustom);
-            }
-        }
-    }else{
-        for(const group of groups){
-            const subGroups=splitGroupByVelocity(group,enableVelocity);
-            for(const sg of subGroups){
-                const sound=`note.${INSTRUMENT_SOUND_MAP[sg.instrument]||'harp'}`;
-                pushCmds(sg,sound,keyToPitch(sg.key,octaveShift),false);
-            }
-        }
-    }
-    chainCmds.sort((a,b)=>{
-        if(a.instrument===b.instrument)return a.key-b.key;
-        const aP=PERCUSSION_INSTRUMENTS.includes(a.instrument),bP=PERCUSSION_INSTRUMENTS.includes(b.instrument);
-        if(aP&&!bP)return 1;
-        if(!aP&&bP)return -1;
-        return a.instrument-b.instrument;
-    });
-    chainCmds.forEach((cmd,i)=>cmd.seq=i+1);
-    const loopEntry=buildLoopEntry(sbName);
-    if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
-    return{cycleCmd,chainCmds};
-}
-function buildJavaCommand(ticks,sound,pitch,volume,sbName){
-    const sorted=ticks,sbRange=(a,b)=>'@a[scores={'+sbName+'='+a+(b===undefined?'':'..'+b)+'}]';
-    if(sorted.length===1)return `execute as ${sbRange(sorted[0])} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-    const min=sorted[0],max=sorted[sorted.length-1];
-    let continuous=true;
-    for(let i=1;i<sorted.length;i++){if(sorted[i]!==sorted[i-1]+1){continuous=false;break;}}
-    if(continuous)return `execute as ${sbRange(min,max)} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-    const gaps=[];
-    for(let i=0;i<sorted.length-1;i++){const gs=sorted[i]+1,ge=sorted[i+1]-1;if(gs<=ge)gaps.push(gs===ge?`unless score @s ${sbName} matches ${gs}`:`unless score @s ${sbName} matches ${gs}..${ge}`);}
-    return `execute as ${sbRange(min,max)} at @s ${gaps.join(' ')} run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-}
-function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity){
-    const {name:sbName,cycleCmd}=getScoreboardCommands();
-    const MAX_LEN=31520,intermediate=[];
-    for(const g of groups){
-        const isPerc=PERCUSSION_INSTRUMENTS.includes(g.instrument),effectiveInstrument=(harpOnly&&!isPerc)?0:g.instrument;
-        const rawKey=g.key+octaveShift*12;let k=rawKey;
-        while(k<JAVA_KEY_MIN)k+=12;
-        while(k>JAVA_KEY_MAX)k-=12;
-        const subs=splitGroupByVelocity({instrument:effectiveInstrument,key:k,ticks:g.ticks,entries:g.entries},enableVelocity);
-        for(const sg of subs)intermediate.push({instrument:effectiveInstrument,adjustedKey:k,ticks:sg.ticks,volumeScale:sg.volumeScale});
-    }
-    const mergedMap=new Map();
-    for(const g of intermediate){
-        const mapKey=`${g.instrument}_${g.adjustedKey}_${g.volumeScale.toFixed(3)}`;
-        if(!mergedMap.has(mapKey))mergedMap.set(mapKey,{instrument:g.instrument,key:g.adjustedKey,ticks:[],volumeScale:g.volumeScale});
-        mergedMap.get(mapKey).ticks.push(...g.ticks);
-    }
-    const chainCmds=[];
-    for(const data of mergedMap.values()){
-        const uniqueTicks=[...new Set(data.ticks)].sort((a,b)=>a-b);
-        const soundName=JAVA_SOUND_MAP[data.instrument]||'harp',sound=`minecraft:block.note_block.${soundName}`,pitch=Math.pow(2,(data.key-54)/12).toFixed(6),volume=data.volumeScale.toFixed(2);
-        let i=0;
-        while(i<uniqueTicks.length){
-            let j=i,bestJ=i;
-            while(j<uniqueTicks.length){
-                const seg=uniqueTicks.slice(i,j+1),cmd=buildJavaCommand(seg,sound,pitch,volume,sbName);
-                if(cmd.length>MAX_LEN&&j>i)break;
-                bestJ=j;j++;
-            }
-            const segTicks=uniqueTicks.slice(i,bestJ+1),cmd=buildJavaCommand(segTicks,sound,pitch,volume,sbName);
-            chainCmds.push({seq:0,noteName:getNoteName(data.key),shiftedNoteName:getNoteName(data.key),instrument:data.instrument,instrumentName:soundName,key:data.key,pitch:pitch,sound:sound,ticks:segTicks,tickCount:segTicks.length,cmd:cmd});
-            i=bestJ+1;
-        }
-    }
-    chainCmds.sort((a,b)=>{
-        if(a.instrument===b.instrument)return a.key-b.key;
-        const aP=PERCUSSION_INSTRUMENTS.includes(a.instrument),bP=PERCUSSION_INSTRUMENTS.includes(b.instrument);
-        if(aP&&!bP)return 1;
-        if(!aP&&bP)return -1;
-        return a.instrument-b.instrument;
-    });
-    chainCmds.forEach((c,i)=>c.seq=i+1);
-    const loopEntry=buildLoopEntry(sbName);
-    if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
-    return{cycleCmd,chainCmds};
-}
 // H.2 渲染结果
 let lastChainCmds=[];
 let chainRenderToken=0;
@@ -1811,20 +1615,33 @@ function renderChainListChunked(chainCmds){
         if(i<chainCmds.length)requestAnimationFrame(next);
     })();
 }
+function readCommandOptions(platform){
+    const soundMode=document.querySelector('input[name="soundMode"]:checked').value;
+    return {
+        platform:platform||document.querySelector('input[name="targetPlatform"]:checked').value,
+        octaveShift:parseInt(document.getElementById('octaveShift').value,10)||0,
+        soundMode,
+        customSoundKey:soundMode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null,
+        enableVelocity:document.getElementById('enableVelocity').checked,
+        scoreboardName:getScoreboardName(),
+        loop:currentLoop
+    };
+}
 function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTick,customSoundKey){
+    const options=readCommandOptions();
+    options.octaveShift=octaveShift;
+    options.soundMode=harpOnly?(customSoundKey?'custom':'harp'):'multi';
+    options.customSoundKey=customSoundKey;
+    return renderScore(notes,songLength,songName,timePerTick,options);
+}
+let lastCompilation=null;
+function renderScore(notes,songLength,songName,timePerTick,options){
     if(!notes||notes.length===0)return false;
     wavProgressReset();
-    const platform=document.querySelector('input[name="targetPlatform"]:checked').value,displayOctaveShift=octaveShift;
-    let renderNotes=notes,effectiveOctaveShift=octaveShift;
-    if(platform==='java'){
-        renderNotes=notes.map(n=>{const rawKey=n.key+octaveShift*12;let k=rawKey;while(k<JAVA_KEY_MIN)k+=12;while(k>JAVA_KEY_MAX)k-=12;return{tick:n.tick,instrument:n.instrument,key:k,velocity:n.velocity,panning:n.panning,pitch:n.pitch};});
-        effectiveOctaveShift=0;
-    }
-    const groups=groupNotesByInstrumentAndPitch(renderNotes),effectiveCustomKey=(harpOnly&&customSoundKey&&customSoundKey.trim()!=='')?customSoundKey.trim():null;
-    const enableVelocityEl=document.getElementById('enableVelocity'),enableVelocity=!!(enableVelocityEl&&enableVelocityEl.checked);
-    let cycleCmd,chainCmds;
-    if(platform==='java')({cycleCmd,chainCmds}=generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity));
-    else({cycleCmd,chainCmds}=generateCommands(groups,effectiveOctaveShift,harpOnly,effectiveCustomKey,enableVelocity));
+    const {platform,octaveShift:displayOctaveShift}=options;
+    const {prepared,cycleCmd,chainCmds}=compileScore(notes,options);
+    const {previewNotes:renderNotes,effectiveOctaveShift}=prepared;
+    lastCompilation={notes,options,prepared};
     document.querySelector('#cycleCmd pre').textContent=cycleCmd;
     lastChainCmds=chainCmds;
     buildPreviewIndexes(renderNotes,chainCmds);
@@ -1832,7 +1649,7 @@ function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTic
     else renderChainListChunked(chainCmds);
     previewNotes=renderNotes;
     previewSongLength=songLength;
-    previewHarpOnly=harpOnly;
+    previewHarpOnly=options.soundMode!=='multi';
     previewCurrentTick=0;
     if(timePerTick!==undefined)previewTimePerTick=timePerTick;
     else previewTimePerTick=50;
@@ -1890,10 +1707,7 @@ function loadScore(arrayBuffer,fileType,enableSnap=document.getElementById('enab
     currentSongName=displaySongName(fileType,result.songName);
     currentSongAuthor=result.songAuthor;
     currentLoop=result.loop;
-    const octaveShift=parseInt(document.getElementById('octaveShift').value)||0;
-    const mode=document.querySelector('input[name="soundMode"]:checked').value;
-    const custom=mode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null;
-    return renderResults(currentNotes,result.songLength,currentSongName,octaveShift,mode!=='multi',result.timePerTick,custom);
+    return renderScore(currentNotes,result.songLength,currentSongName,result.timePerTick,readCommandOptions());
 }
 function processMidi(arrayBuffer,enableSnap){
     return loadScore(arrayBuffer,'midi',enableSnap);
@@ -1911,19 +1725,13 @@ function handleFile(arrayBuffer,fileType){
         return false;
     }
 }
-function sanitizeCustomSound(value){return value.replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
 // I.3 重新渲染并恢复状态
 function updateRenderAndRestoreState(){
     if(!currentNotes.length)return;
     const wasPlaying=isPlaying;
     const currentTick=previewCurrentTick;
     if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
-    const octaveShift=parseInt(document.getElementById('octaveShift').value);
-    const mode=document.querySelector('input[name="soundMode"]:checked').value;
-    const isHarpOrCustom=(mode==='harp'||mode==='custom');
-    let customSoundKey=null;
-    if(mode==='custom')customSoundKey=sanitizeCustomSound(document.getElementById('customSoundInput').value);
-    renderResults(currentNotes,previewSongLength,currentSongName,octaveShift,isHarpOrCustom,previewTimePerTick,customSoundKey);
+    renderScore(currentNotes,previewSongLength,currentSongName,previewTimePerTick,readCommandOptions());
     previewCurrentTick=Math.min(currentTick,previewSongLength-1);
     if(previewCurrentTick<0)previewCurrentTick=0;
     updateProgressVisual(previewCurrentTick);
@@ -4200,26 +4008,20 @@ document.addEventListener('pointerdown',function(e){
 })();
 // T 导出下拉框与按钮
 // T.1 按目标平台在后台生成指令（不影响页面已渲染数据）
-function generateChainCmdsForPlatform(targetPlatform){
-    if(!currentNotes||currentNotes.length===0)return[];
-    const octaveShift=parseInt(document.getElementById('octaveShift').value)||0,mode=document.querySelector('input[name="soundMode"]:checked').value,harpOnly=(mode==='harp'||mode==='custom');
-    let customSoundKey=null;
-    if(mode==='custom')customSoundKey=sanitizeCustomSound(document.getElementById('customSoundInput').value);
-    const effectiveCustomKey=(harpOnly&&customSoundKey&&customSoundKey.trim()!=='')?customSoundKey.trim():null;
-    let renderNotes=currentNotes,effectiveOctaveShift=octaveShift;
-    if(targetPlatform==='java'){
-        renderNotes=currentNotes.map(n=>{const rawKey=n.key+octaveShift*12;let k=rawKey;while(k<JAVA_KEY_MIN)k+=12;while(k>JAVA_KEY_MAX)k-=12;return{tick:n.tick,instrument:n.instrument,key:k,velocity:n.velocity,panning:n.panning,pitch:n.pitch};});
-        effectiveOctaveShift=0;
-    }
-    const enableVelocityEl=document.getElementById('enableVelocity'),enableVelocity=!!(enableVelocityEl&&enableVelocityEl.checked),groups=groupNotesByInstrumentAndPitch(renderNotes);
-    if(targetPlatform==='java')return generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity).chainCmds;
-    return generateCommands(groups,effectiveOctaveShift,harpOnly,effectiveCustomKey,enableVelocity).chainCmds;
+function generateChainCmdsForPlatform(targetPlatform,options=readCommandOptions(targetPlatform)){
+    if(!currentNotes.length)return [];
+    return compileScore(currentNotes,options).chainCmds;
 }
-// T.2 导出时只读取当前指令，跨平台生成的指令不写回页面，避免异步导出覆盖后续改名。
+// T.2 只有完整参数与页面快照相同时才复用指令。跨平台生成不写回页面。
+function matchesCompilation(notes,options){
+    return lastCompilation&&lastCompilation.notes===notes&&
+        Object.keys(options).every(key=>lastCompilation.options[key]===options[key]);
+}
 function getExportData(targetPlatform){
-    const currentPlatform=document.querySelector('input[name="targetPlatform"]:checked').value;
-    const chainCmds=currentPlatform===targetPlatform?lastChainCmds:generateChainCmdsForPlatform(targetPlatform);
-    return {...getScoreboardCommands(),chainCmds};
+    const options=readCommandOptions(targetPlatform);
+    const chainCmds=matchesCompilation(currentNotes,options)?lastChainCmds:
+        generateChainCmdsForPlatform(targetPlatform,options);
+    return {...scoreboardCommands(options.scoreboardName),chainCmds};
 }
 // T.3 各导出的具体实现
 // 下载与投稿共用一份编码入口，始终从基岩版分组写出。
@@ -4235,18 +4037,18 @@ async function doExportCBND(){
     downloadCBND(binary,`${originalFileName||'song'}.cbnd`);
 }
 function doExportText(){
-    if(!lastChainCmds.length){showToast(t("f295"),'warn');return;}
     const platform=document.querySelector('input[name="targetPlatform"]:checked').value;
     const harpOnly=document.querySelector('input[name="soundMode"]:checked').value==='harp';
-    const sbName=getScoreboardName();
+    const {name:sbName,chainCmds}=getExportData(platform);
+    if(!chainCmds.length){showToast(t("f295"),'warn');return;}
     let content;
     if(platform==='java'){
         content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
     }else{
         content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
     }
-    for(let i=0;i<lastChainCmds.length;i++){
-        const c=lastChainCmds[i];
+    for(let i=0;i<chainCmds.length;i++){
+        const c=chainCmds[i];
         if(c.isLoop)content+=t("cae2",{start:c.loopStart,end:c.loopEnd});
         content+=`${c.cmd}\n\n`;
     }

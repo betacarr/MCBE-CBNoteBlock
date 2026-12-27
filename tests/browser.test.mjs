@@ -159,6 +159,46 @@ for (const file of ['dev.html','index.html']) {
         assert.equal(await page.evaluate(() => isPlaying),false);
     });
 
+    if (!baseline) check('预览与两平台导出使用同一组参数，跨平台不覆盖页面', async page => {
+        await upload(page,nbs,'pulse.nbs');
+        await page.selectOption('#octaveShift','-2');
+        await page.check('#enableVelocity');
+        await page.check('[name=soundMode][value=custom]');
+        await page.fill('#customSoundInput','note.!pling');
+        await page.locator('#customSoundInput').blur();
+        await rename(page,'a-1');
+        const compare = async platform => {
+            const result = await page.evaluate(platform => {
+                const before=lastChainCmds;
+                const target=platform==='java'?'bedrock':'java';
+                const visible=getExportData(platform);
+                const cross=getExportData(target);
+                const expected=compileScore(currentNotes,readCommandOptions(target));
+                return {
+                    reused:visible.chainCmds===before, untouched:before===lastChainCmds,
+                    match:JSON.stringify(cross.chainCmds)===JSON.stringify(expected.chainCmds),
+                    current:visible.chainCmds.map(c=>c.cmd), target:cross.chainCmds.map(c=>c.cmd),
+                    name:cross.name,cycle:cross.cycleCmd
+                };
+            },platform);
+            assert.ok(result.reused && result.untouched && result.match);
+            assert.equal(result.name,'a-1');
+            assert.equal(result.cycle,'scoreboard players add @a a-1 1');
+            assert.deepEqual(result.current,await page.locator('#chainList pre').allTextContents());
+            assert.ok(result.target.every(cmd => cmd.includes('a-1')));
+            return result;
+        };
+        const custom = await compare('bedrock');
+        assert.match(custom.current[0],/playsound note\.pling /);
+        assert.match(custom.target[0],/playsound minecraft:block\.note_block\.harp /);
+        await page.check('[name=soundMode][value=harp]');
+        await page.check('[name=targetPlatform][value=java]');
+        const java = await compare('java');
+        assert.deepEqual(java.current,custom.target);
+        await page.check('[name=targetPlatform][value=bedrock]');
+        assert.deepEqual((await compare('bedrock')).current,java.target);
+    });
+
     if (!baseline) for (const platform of ['bedrock','java']) {
         check('CBND · ' + platform + ' 预览下下载、投稿前重复编码与循环标记', async page => {
             await page.check('[name=targetPlatform][value=' + platform + ']');

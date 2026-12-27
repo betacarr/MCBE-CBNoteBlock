@@ -6,7 +6,8 @@
     "test:baseline": "node tests/browser.test.mjs --baseline",
     "build": "node scripts/build.mjs",
     "build:check": "node scripts/build.mjs --check",
-    "test:core": "node --test tests/core.test.mjs"
+    "test:core": "node --test tests/core.test.mjs",
+    "test:compare": "node tests/compare.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.64.1",

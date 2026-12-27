@@ -81,3 +81,48 @@ test('文件错误由核心报告，翻译留给调用者', () => {
     assert.throws(() => core.parseCBND(bufferOf([20,1,0])),{code:'CBND_START'});
     assert.throws(() => core.buildNBSFile([],1,20,null),{code:'NBS_EMPTY'});
 });
+
+test('共享预处理结果，不改写冻结的音符、分组、选项和循环', () => {
+    const notes = frozen([...noteSet,...noteSet]);
+    const options = frozen({platform:'bedrock',octaveShift:1,soundMode:'custom',customSoundKey:' note.!pling ',
+        enableVelocity:true,scoreboardName:' score-1! ',loop});
+    const prepared = frozen(core.prepareNotes(notes,options));
+    const before = structuredClone(prepared);
+    const result = core.compilePrepared(prepared,options);
+    assert.deepEqual(core.compileScore(notes,options),{...result,prepared});
+    assert.deepEqual(prepared,before);
+    assert.equal(result.name,'score-1');
+    assert.equal(result.resetCmd,'scoreboard players set @a score-1 0');
+    assert.equal(result.cycleCmd,'scoreboard players add @a score-1 1');
+    assert.deepEqual(result.chainCmds.map(c => [c.seq,c.sound,c.ticks]),
+        [[1,'note.pling',[0]],[2,'note.pling',[7,20]],[3,'note.bd',[7]],[4,'',[]]]);
+    assert.equal(result.chainCmds[0].cmd,'execute as @a[scores={score-1=1}] at @s run playsound note.pling @s ~ ~ ~ 0.13 2');
+    assert.equal(result.chainCmds.at(-1).cmd,'scoreboard players set @a[scores={score-1=22..}] score-1 7');
+    const plain = core.compilePrepared(prepared,{soundMode:'harp'});
+    assert.deepEqual(plain.chainCmds.map(c => c.sound),['note.harp','note.bd']);
+    assert.equal(plain.name,'t');
+    assert.deepEqual(core.compilePrepared(prepared,options),result);
+});
+
+test('Java 折叠音域、合并分组、保留力度并用原始 tick 建立区间', () => {
+    const notes = frozen([30,42,54,66,78].map((key,i) => ({key,tick:i,instrument:2,velocity:64})));
+    const {prepared,chainCmds} = core.compileScore(notes,{platform:'java',octaveShift:1,
+        scoreboardName:'ABCDEFGHIJKLMNOP1234',enableVelocity:true,soundMode:'harp',
+        loop:{enabled:true,startTick:21,songLength:21}});
+    assert.deepEqual(prepared.previewNotes.map(n => n.key),[42,54,66,66,66]);
+    assert.equal(prepared.effectiveOctaveShift,0);
+    assert.deepEqual(chainCmds.map(c => c.ticks),[[0],[1],[2,3,4]]);
+    assert.equal(chainCmds[2].cmd,'execute as @a[scores={ABCDEFGHIJKLMNOP=2..4}] at @s run playsound minecraft:block.note_block.basedrum record @s ~ ~ ~ 0.50 2.000000');
+    assert.deepEqual(core.generateJavaCommands(prepared.groups,0,true,true,{scoreboardName:'ABCDEFGHIJKLMNOP'}).chainCmds,chainCmds);
+    assert.deepEqual(core.compileScore(notes).prepared.previewNotes,notes);
+});
+
+test('基岩版连号压缩、同刻去重及启用力度后的分桶', () => {
+    const notes = [0,0,1,2,5,8,9].map((tick,i) => ({key:54,tick,instrument:0,velocity:i?127:16}));
+    const {chainCmds} = core.compileScore(notes);
+    assert.equal(chainCmds.length,1);
+    assert.equal(chainCmds[0].cmd,'execute as @a[scores={t=-1..}] at @s unless entity @s[scores={t=!1..3,t=!6,t=!9..10}] run playsound note.harp @s ~ ~ ~ 1 1');
+    const split = core.compileScore(notes,{enableVelocity:true});
+    assert.deepEqual(split.chainCmds.map(c => c.ticks),[[0],[0,1,2,5,8,9]]);
+    assert.equal(core.compileScore([]).chainCmds.length,0);
+});
