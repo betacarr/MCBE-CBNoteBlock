@@ -762,6 +762,7 @@
 // A.1 文件与播放状态
 var currentFileArrayBuffer=null;
 var currentFileType=null;
+let currentFileOrigin='',currentFile=null,activeFileLoad=null;
 let originalFileName='',currentSongName='',currentSongAuthor='',previewTimePerTick=50,previewTimer=null,playbackStartTime=0,isDragging=false,dragTargetTick=0,isDraggingProgress=false,wasPlayingBeforeDrag=false,importSeq=0,importCopiedSet=new Set(),importCanvas=null,importCtx=null,importFlashUntil=0;
 let elProgressFill=null,elTickDisplay=null;
 let currentSongId='',shareBtnTimer=null,pendingShareSong=null,shareParamsImported=false;
@@ -1244,10 +1245,11 @@ function ensureAudioChain(){
 }
 // F.2 合成音符播放
 async function playNoteSynthesizer(note){
+    const notes=currentNotes;
     const {soundName,playbackRate,gain:noteGain}=previewNoteParams(note,cachedOctaveShift,previewHarpOnly);
     const volume=previewVolume*noteGain;
     const buffer=await loadSample(soundName);
-    if(!buffer)return;
+    if(!buffer||notes!==currentNotes)return;
     const ctx=ensureAudioChain();
     const now=ctx.currentTime;
     const source=ctx.createBufferSource();
@@ -1614,16 +1616,15 @@ function renderChainListChunked(chainCmds,reuse=false){
         if(i<chainCmds.length)requestAnimationFrame(next);
     })();
 }
-function readCommandOptions(platform){
-    const soundMode=document.querySelector('input[name="soundMode"]:checked').value;
+function readCommandOptions(platform,settings=currentShareParams(),loop=currentLoop){
     return {
-        platform:platform||document.querySelector('input[name="targetPlatform"]:checked').value,
-        octaveShift:parseInt(document.getElementById('octaveShift').value,10)||0,
-        soundMode,
-        customSoundKey:soundMode==='custom'?sanitizeCustomSound(document.getElementById('customSoundInput').value):null,
-        enableVelocity:document.getElementById('enableVelocity').checked,
-        scoreboardName:getScoreboardName(),
-        loop:currentLoop
+        platform:platform||settings.plat,
+        octaveShift:settings.oct,
+        soundMode:settings.mode,
+        customSoundKey:settings.mode==='custom'?settings.custom:null,
+        enableVelocity:!!settings.vel,
+        scoreboardName:settings.sb,
+        loop
     };
 }
 function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTick,customSoundKey){
@@ -1647,9 +1648,9 @@ function renderScoreStats(){
     stats.innerHTML=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${escapeHtml(name||'')} | ${t("0cee",{n:notes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:octaveShift})}${octaveNote}${loopTag}</span>`;
 }
 // 新曲谱才重置播放游标和计时器。参数变更只替换受影响的数据。
-function renderScore(notes,songLength,songName,timePerTick,options){
+function renderScore(notes,songLength,songName,timePerTick,options,compiled){
     if(!notes||!notes.length)return false;
-    const result=compileScore(notes,options);
+    const result=compiled||compileScore(notes,options);
     if(isPlaying)stopPreview();
     window._lastHighlighted=null;
     previewSongLength=songLength;
@@ -1706,6 +1707,9 @@ function scoreErrorText(error){
         case 'CBND_EOF':return t("d5f6");
         case 'CBND_START':return t("4027");
         case 'FILE_TYPE':return t("119c");
+        case 'SCORE_EMPTY':return t("08f4");
+        case 'INVALID_SCORE':
+        case 'MIDI_INVALID':return t("46d5");
         case 'NBS_PARSE':return t("ec58")+message;
         case 'NBS_EMPTY':return t("653a");
         case 'WAV_NO_SAMPLES':return t("4078");
@@ -1719,37 +1723,104 @@ function displaySongName(fileType,songName){
     if(fileType==='cbnd')return t("7e63");
     return songName;
 }
-function loadScore(arrayBuffer,fileType,enableSnap=document.getElementById('enableSnap').checked){
-    const result=parseScore(arrayBuffer,fileType,{enableSnap});
-    if(!result.notes.length){
-        reportError(t("08f4"),{el:'stats'});
-        return false;
-    }
+// 请求与已提交的文件分别标识。取消只能节约资源，提交权始终由最新请求决定。
+function beginFileLoad(){
+    const prev=activeFileLoad;
+    const load=typeof AbortController==='undefined'?{}:new AbortController();
+    activeFileLoad=load;
+    prev?.abort?.();
+    return load;
+}
+function syncFileInput(file){
+    const input=document.getElementById('fileInput');
+    if(file&&input.files[0]===file)return;
+    input.value='';
+    if(!file)return;
+    try{
+        const list=new DataTransfer();
+        list.items.add(file);
+        input.files=list.files;
+    }catch(_){/* 较旧浏览器无法回填文件时保持空白，避免显示失败的候选文件名。 */}
+}
+function failFileLoad(load,msg,toast=msg){
+    if(load!==activeFileLoad)return false;
+    syncFileInput(currentFile?.localFile);
+    const stats=document.getElementById('stats');
+    stats.removeAttribute('data-i18n');
+    const el=stats.querySelector('.success')?
+        stats.querySelector('div')||stats.appendChild(document.createElement('div')):stats;
+    reportError(msg,{el,toast});
+    return false;
+}
+function parseMusicBuffer(arrayBuffer,fileType,enableSnap){
+    return validateScore(parseScore(arrayBuffer,fileType,{enableSnap}));
+}
+function applyMusicFile({load,file,arrayBuffer,fileType,score,snap,imported,options,compiled,realign}){
+    if(load!==activeFileLoad)return false;
+    for(const source of activeSources.splice(0))source.stop();
+    currentFile=file;
     currentFileArrayBuffer=arrayBuffer;
     currentFileType=fileType;
-    document.getElementById('enableSnap').disabled=fileType!=='midi';
+    originalFileName=file.name;
+    currentFileOrigin=file.origin;
+    currentSongId=file.id;
+    currentNotes=score.notes;
+    currentSongName=displaySongName(fileType,score.songName);
+    currentSongAuthor=score.songAuthor;
+    currentLoop=score.loop;
     redstoneCache=null;
-    currentNotes=result.notes;
-    currentSongName=displaySongName(fileType,result.songName);
-    currentSongAuthor=result.songAuthor;
-    currentLoop=result.loop;
-    return renderScore(currentNotes,result.songLength,currentSongName,result.timePerTick,readCommandOptions());
+    const snapEl=document.getElementById('enableSnap');
+    file.enableSnap=snap;
+    snapEl.checked=snap;
+    snapEl.disabled=fileType!=='midi';
+    if(!realign){
+        syncFileInput(file.localFile);
+        resetSongShare();
+        shareParamsImported=!!imported;
+        if(imported)writeShareParams(imported);
+    }
+    renderScore(currentNotes,score.songLength,currentSongName,score.timePerTick,options,compiled);
+    if(!realign){
+        window.dispatchEvent(new CustomEvent('cbnote:file-loaded',{
+            detail:{origin:currentFileOrigin,name:originalFileName,id:currentSongId}
+        }));
+    }
+    return true;
+}
+function loadScore(arrayBuffer,fileType,enableSnap,{
+    load=beginFileLoad(),fileName='song',origin='local',songId='',localFile=null,shareParams=null,realign=false
+}={}){
+    if(load!==activeFileLoad)return false;
+    let candidate;
+    try{
+        const settings=currentShareParams();
+        const imported=normalizeShareParams(shareParams,settings);
+        const snap=enableSnap??Boolean((imported||settings).snap);
+        const score=parseMusicBuffer(arrayBuffer,fileType,snap);
+        const options=readCommandOptions(null,imported||settings,score.loop);
+        const compiled=compileScore(score.notes,options);
+        const pureName=String(fileName||'').split(/[\\/]/).pop();
+        const file=realign?currentFile:{
+            name:stripFileExt(pureName)||'song',origin,id:origin==='online'?songId:'',localFile
+        };
+        candidate={load,file,arrayBuffer,fileType,score,snap,imported,options,compiled,realign};
+    }catch(e){
+        if(realign&&load===activeFileLoad)document.getElementById('enableSnap').checked=currentFile.enableSnap;
+        return failFileLoad(load,(e.code==='SCORE_EMPTY'?'':t("88fc"))+scoreErrorText(e));
+    }
+    return applyMusicFile(candidate);
 }
 function processMidi(arrayBuffer,enableSnap){
+    if(currentFileType==='midi'&&arrayBuffer===currentFileArrayBuffer){
+        return loadScore(arrayBuffer,'midi',enableSnap,{load:activeFileLoad,realign:true});
+    }
     return loadScore(arrayBuffer,'midi',enableSnap);
 }
 document.getElementById('enableSnap').addEventListener('change',function(){
     if(currentFileType==='midi'&&currentFileArrayBuffer)processMidi(currentFileArrayBuffer,this.checked);
 });
-function handleFile(arrayBuffer,fileType){
-    currentSongId='';
-    try{
-        return loadScore(arrayBuffer,fileType);
-    }catch(e){
-        console.error(t("245a"),e);
-        reportError(t("88fc")+scoreErrorText(e),{el:'stats'});
-        return false;
-    }
+function handleFile(arrayBuffer,fileType,fileName='song',load,localFile){
+    return loadScore(arrayBuffer,fileType,undefined,{load,fileName,localFile});
 }
 // I.3 相同参数不重复刷新。仅 Java 移调或切换平台需要重新映射试听音符。
 function updateRenderAndRestoreState(){
@@ -1773,19 +1844,21 @@ function updateRenderAndRestoreState(){
 document.getElementById('fileInput').addEventListener('change',(e)=>{
     const file=e.target.files[0];
     if(!file)return;
+    const load=beginFileLoad();
     const fileName=file.name.toLowerCase();
-    const fullName=file.name;
-    const baseName=stripFileExt(fullName);
-    originalFileName=baseName||'song';
-    currentFileOrigin='local';
-    apiUpdateUploadBox();
     const fileType=fileName.endsWith('.nbs')?'nbs':(fileName.endsWith('.mid')||fileName.endsWith('.midi')?'midi':fileName.endsWith('.cbnd')?'cbnd':null);
-    if(!fileType){showToast(t("ad78"),'error');return;}
-    document.getElementById('stats').innerHTML=t("6ba1");
-    const reader=new FileReader();
-    reader.onload=(e)=>handleFile(e.target.result,fileType);
-    reader.onerror=()=>reportError(t("b65c"),{el:'stats'});
-    reader.readAsArrayBuffer(file);
+    if(!fileType)return failFileLoad(load,t("ad78"));
+    if(!currentFile)document.getElementById('stats').textContent=t("6ba1");
+    const failure=()=>failFileLoad(load,t("b65c"));
+    try{
+        const reader=new FileReader();
+        const cancel=()=>reader.abort?.();
+        load.signal?.addEventListener('abort',cancel,{once:true});
+        reader.onloadend=()=>load.signal?.removeEventListener('abort',cancel);
+        reader.onload=event=>handleFile(event.target.result,fileType,file.name,load,file);
+        reader.onerror=reader.onabort=failure;
+        reader.readAsArrayBuffer(file);
+    }catch(_){failure();}
 });
 // J.2 播放控制
 document.getElementById('playBtn').addEventListener('click',function(){
@@ -2379,20 +2452,18 @@ function renderLatestSongs(songs){
     container.querySelectorAll('.playlist-item').forEach(el=>{
         el.addEventListener('click',function(){
             const nm=this.getAttribute('data-name');
-            if(nm)apiLastLoadedName=nm;
             loadSongFromPlaylist(this.dataset.file,this.dataset.type,nm);
         });
     });
 }
 // O.3 加载在线歌曲
 async function loadSongFromPlaylist(filePath,type,displayName){
-    currentSongId=songIdFromFile(filePath);
-    document.getElementById('fileInput').value='';
-    const statsEl=document.getElementById('stats');
+    const load=beginFileLoad();
     const shortName=String(filePath).split('/').pop();
     try{
         let resp;
-        try{resp=await fetch(filePath);}catch(netErr){const msg=netErr&&netErr.message?netErr.message:String(netErr);throw new Error(t("1e90",{path:filePath,msg:msg}));}
+        try{resp=await fetch(filePath,{signal:load.signal});}catch(netErr){const msg=netErr&&netErr.message?netErr.message:String(netErr);throw new Error(t("1e90",{path:filePath,msg:msg}));}
+        if(load!==activeFileLoad)return false;
         if(!resp.ok){
             let why='';
             try{
@@ -2407,15 +2478,11 @@ async function loadSongFromPlaylist(filePath,type,displayName){
         try{buffer=await resp.arrayBuffer();}catch(readErr){const msg=readErr&&readErr.message?readErr.message:String(readErr);throw new Error(t("0345",{path:filePath,msg:msg}));}
         if(!buffer||buffer.byteLength===0)throw new Error(t("bab6",{path:filePath}));
         const nameForFile=(displayName&&String(displayName).trim())?String(displayName).trim():filePath;
-        loadAndParseBuffer(buffer,type,nameForFile,'online');
+        return loadAndParseBuffer(buffer,type,nameForFile,'online',true,{load,songId:songIdFromFile(filePath)});
     }catch(e){
-        const fullMsg=(e&&e.message)?e.message:String(e);
-        console.error(t("d287",{path:filePath}),e);
-        const dead=isApiUnreachable(e);
-        if(statsEl)statsEl.innerHTML='<span class="error">'+ICON_ERROR+' '+t("2360")+'<br>'
-            +t("f986")+escapeHtml(shortName)+'<br>'
-            +t("dd64")+escapeHtml(fullMsg).replace(/\n/g,'<br>')+'</span>';
-        showToast(dead?API_DEAD_MSG:t("38d2",{reason:fullMsg}),'error');
+        const msg=e?.message||String(e);
+        return failFileLoad(load,t("2360")+shortName+' '+msg,
+            isApiUnreachable(e)?API_DEAD_MSG:t("38d2",{reason:msg}));
     }
 }
 // O.2 分享链接：?shareid=<id> 时自动拉取并加载歌曲（不自动播放）
@@ -2440,38 +2507,36 @@ function noticeDisabled(){
 }
 async function initSharedSong(){
     const sid=sharedSongId();
-    if(!sid)return;
-    const statsEl=document.getElementById('stats');
-    if(statsEl)statsEl.innerHTML='<span style="color:var(--text-muted);">'+escapeHtml(t("ca3b"))+'</span>';
+    if(!sid)return false;
+    const load=beginFileLoad();
+    const shareParams=decodeShareParams(new URLSearchParams(location.search).get('pmt'));
+    if(!currentFile)document.getElementById('stats').textContent=t("ca3b");
     try{
         let meta=null;
         try{
-            const mr=await apiFetch('/api/song/'+encodeURIComponent(sid),null,API_REQ_TIMEOUT_MS);
+            const mr=await apiFetch('/api/song/'+encodeURIComponent(sid),{signal:load.signal},API_REQ_TIMEOUT_MS);
             if(!mr.ok)await apiThrowForResponse(mr);
             const mj=await mr.json();
             if(mj&&mj.ok&&mj.data)meta=mj.data;
         }catch(_metaErr){
             meta=null;
         }
-        const songName=(meta&&meta.name)?String(meta.name):'';
-        const dr=await apiFetch('/api/download/'+encodeURIComponent(sid),null,API_REQ_TIMEOUT_MS*4);
+        if(load!==activeFileLoad)return false;
+        const songName=meta?.name?String(meta.name):'song-'+sid;
+        const dr=await apiFetch('/api/download/'+encodeURIComponent(sid),{signal:load.signal},API_REQ_TIMEOUT_MS*4);
+        if(load!==activeFileLoad)return false;
         if(!dr.ok)await apiThrowForResponse(dr);
         const buf=await dr.arrayBuffer();
         if(!buf||buf.byteLength===0)throw new Error(t("bab6",{path:'/api/download/'+sid}));
-        apiLastLoadedName=songName;
-        currentSongId=sid;
-        shareParamsImported=false;
-        try{applyShareParams();}catch(_paramErr){}
-        loadAndParseBuffer(buf,'cbnd',songName||('song-'+sid),'online',false);
-        pendingShareSong={meta:meta,songId:sid};
+        if(!loadAndParseBuffer(buf,'cbnd',songName,'online',false,{load,songId:sid,shareParams}))return false;
+        if(load!==activeFileLoad)return false;
+        pendingShareSong={meta,songId:sid};
         maybeOpenPendingShare();
+        return true;
     }catch(e){
-        const raw=String((e&&e.message)||e);
-        const dead=isApiUnreachable(e);
-        if(statsEl)statsEl.innerHTML='<span class="error">'+ICON_ERROR+' '+t("2360")+'<br>'
-            +t("f986")+'#'+escapeHtml(sid)+'<br>'
-            +t("dd64")+escapeHtml(raw).replace(/\n/g,'<br>')+'</span>';
-        showToast(dead?API_DEAD_MSG:t("0579",{reason:raw}),'error');
+        const msg=e?.message||String(e);
+        return failFileLoad(load,t("2360")+'#'+sid+' '+msg,
+            isApiUnreachable(e)?API_DEAD_MSG:t("0579",{reason:msg}));
     }
 }
 // O.2.2 分享：歌曲 ID、参数设置与分享弹窗
@@ -2545,58 +2610,48 @@ function buildShareLink(songId){
     }catch(_){}
     return SHARE_BASE+'?'+p.toString();
 }
-function applyShareParamsObj(v){
-    if(!v||typeof v!=='object')return false;
-    let applied=false;
-    const oct=v.oct;
-    if(typeof oct==='number'&&isFinite(oct)){
-        const el=document.getElementById('octaveShift');
-        const n=Math.max(-4,Math.min(4,Math.round(oct)));
-        if(el&&[...el.options].some(o=>o.value===String(n))){el.value=String(n);cachedOctaveShift=n;applied=true;}
+// 分享参数只参与候选曲谱的编译，成功后再更新控件。
+function normalizeShareParams(v,base){
+    if(!v||typeof v!=='object')return null;
+    const next={};
+    if(Number.isFinite(v.oct))next.oct=Math.max(-4,Math.min(4,Math.round(v.oct)));
+    if(v.plat==='java'||v.plat==='bedrock')next.plat=v.plat;
+    if(['multi','harp','custom'].includes(v.mode))next.mode=v.mode;
+    if(typeof v.custom==='string'&&v.custom&&v.mode==='custom')next.custom=sanitizeCustomSound(v.custom);
+    for(const key of ['vel','snap']){
+        if([0,1,'0','1'].includes(v[key]))next[key]=Number(v[key]);
     }
-    const plat=v.plat;
-    if(plat==='java'||plat==='bedrock'){
-        const el=document.querySelector('input[name="targetPlatform"][value="'+plat+'"]');
-        if(el){el.checked=true;applied=true;}
-    }
-    let mode=v.mode;
-    if(mode==='custom'&&document.querySelector('input[name="targetPlatform"]:checked').value==='java')mode='multi';
-    if(mode==='multi'||mode==='harp'||mode==='custom'){
-        const el=document.querySelector('input[name="soundMode"][value="'+mode+'"]');
-        if(el){el.disabled=false;el.checked=true;applied=true;}
-        const ci=document.getElementById('customSoundInput');
-        if(ci){
-            if(mode==='custom'){ci.style.display='inline-block';ci.disabled=false;}
-            else{ci.style.display='none';ci.disabled=true;}
-        }
-    }
-    if(typeof v.custom==='string'&&v.custom&&mode==='custom'){
-        const ci=document.getElementById('customSoundInput');
-        if(ci){ci.value=sanitizeCustomSound(v.custom);applied=true;}
-    }
-    if(v.vel===0||v.vel===1||v.vel==='0'||v.vel==='1'){
-        const el=document.getElementById('enableVelocity');
-        if(el){el.checked=(String(v.vel)==='1');applied=true;}
-    }
-    if(v.snap===0||v.snap===1||v.snap==='0'||v.snap==='1'){
-        const el=document.getElementById('enableSnap');
-        if(el){el.checked=(String(v.snap)==='1');applied=true;}
-    }
-    if(typeof v.sb==='string'&&v.sb){
-        const el=document.getElementById('scoreboardName');
-        if(el){el.value=sanitizeScoreboardName(v.sb);if(typeof refreshScoreboardExamples==='function')refreshScoreboardExamples();applied=true;}
-    }
-    return applied;
+    if(typeof v.sb==='string'&&v.sb)next.sb=sanitizeScoreboardName(v.sb);
+    if(!Object.keys(next).length)return null;
+    const settings={...base,...next};
+    if(settings.plat==='java'&&settings.mode==='custom')settings.mode='multi';
+    return settings;
 }
-function applyShareParams(){
-    const q=new URLSearchParams(location.search);
-    if(!q.has('shareid'))return false;
-    let applied=false;
-    if(q.has('pmt')){
-        const obj=decodeShareParams(q.get('pmt'));
-        if(obj){applied=applyShareParamsObj(obj);shareParamsImported=applied;}
+function writeShareParams(settings){
+    document.getElementById('octaveShift').value=String(settings.oct);
+    document.querySelector('input[name="targetPlatform"][value="'+settings.plat+'"]').checked=true;
+    document.querySelector('input[name="soundMode"][value="custom"]').disabled=settings.plat==='java';
+    document.querySelector('input[name="soundMode"][value="'+settings.mode+'"]').checked=true;
+    const custom=document.getElementById('customSoundInput');
+    custom.disabled=settings.mode!=='custom';
+    custom.style.display=custom.disabled?'none':'inline-block';
+    if(!custom.disabled)custom.value=settings.custom;
+    document.getElementById('enableVelocity').checked=!!settings.vel;
+    document.getElementById('scoreboardName').value=settings.sb;
+}
+function resetSongShare(){
+    pendingShareSong=null;
+    if(shareBtnTimer)clearTimeout(shareBtnTimer);
+    shareBtnTimer=null;
+    const btn=document.getElementById('shareBtn');
+    btn.classList.remove('copied');
+    btn.textContent=t("4f85");
+    const modal=document.getElementById('shareModal');
+    if(!modal.classList.contains('hidden')){
+        modal.classList.add('hidden');
+        document.body.style.overflow='';
     }
-    return applied;
+    document.getElementById('shareCard').replaceChildren();
 }
 function shareCardHtml(meta,songId){
     if(!meta)meta={};
@@ -2658,6 +2713,7 @@ function initShareUi(){
                 else showToast(t("4704"),'warn');
                 return;
             }
+            const file=currentFile;
             const link=buildShareLink(currentSongId);
             const markCopied=function(){
                 btn.classList.add('copied');
@@ -2671,13 +2727,13 @@ function initShareUi(){
             const writeClip=function(){
                 if(navigator.clipboard&&navigator.clipboard.writeText){
                     return navigator.clipboard.writeText(link).then(function(){return true;}).catch(function(){
-                        return fallbackCopy(link);
+                        return file===currentFile&&fallbackCopy(link);
                     });
                 }
                 return Promise.resolve(fallbackCopy(link));
             };
             markCopied();
-            writeClip().then(function(ok){if(!ok){showToast(t("aad6"),'error');}});
+            writeClip().then(function(ok){if(file===currentFile&&!ok){showToast(t("aad6"),'error');}});
         });
     }
     const modal=document.getElementById('shareModal');
@@ -2687,43 +2743,26 @@ function initShareUi(){
     if(modal)modal.addEventListener('click',function(e){if(e.target===this)close();});
 }
 // O.3 解析并渲染（autoPlay 传 false 时加载后不自动播放）
-function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay){
-    if(origin!=='online')currentSongId='';
-    try{
-        currentFileOrigin=(origin==='online')?'online':'local';
-        apiUpdateUploadBox();
-        const pureName=String(fileName).split('/').pop().split('\\').pop();
-        originalFileName=stripFileExt(pureName)||'song';
-        if(!loadScore(arrayBuffer,fileType))return;
-        if(autoPlay!==false&&previewNotes&&previewNotes.length>0)setTimeout(()=>{startPreview();},100);
-    }catch(e){
-        const shortName=String(fileName||'').split('/').pop().split('\\').pop();
-        const msg=scoreErrorText(e);
-        console.error(t("395f",{name:fileName}),e);
-        document.getElementById('stats').innerHTML='<span class="error">'+ICON_ERROR+' '+t("a983")+'<br>'+t("f986")+escapeHtml(shortName)+'<br>'+t("dd64")+escapeHtml(msg)+'</span>';
-        showToast(t("88fc")+msg,'error');
+function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay,{
+    load=beginFileLoad(),songId=songIdFromFile(fileName),shareParams=null
+}={}){
+    if(!loadScore(arrayBuffer,fileType,undefined,{
+        load,fileName,origin:origin==='online'?'online':'local',songId,shareParams
+    }))return false;
+    if(autoPlay!==false&&previewNotes.length){
+        const file=currentFile;
+        setTimeout(()=>{
+            if(load===activeFileLoad&&file===currentFile&&!isPlaying)startPreview();
+        },100);
     }
+    return true;
 }
 // O.4 歌单弹窗事件
 function initApiPanel(){
     apiLoadConfig();
     const btnUp=document.getElementById('apiUploadBtn');
     if(btnUp)btnUp.addEventListener('click',function(){apiUploadCurrentSong();});
-    const nameEl=document.getElementById('apiUploadName');
-    if(nameEl){
-        nameEl.addEventListener('input',function(){apiUploadNameDirty=true;});
-        apiSyncUploadName();
-    }
-    apiHookFileNameChange();
-    const statsEl=document.getElementById('stats');
-    if(statsEl&&typeof MutationObserver!=='undefined'){
-        new MutationObserver(function(){apiSyncUploadName();})
-            .observe(statsEl,{childList:true,subtree:true,characterData:true});
-    }
-    const openBtnEl=document.getElementById('openPlaylistBtn');
-    if(openBtnEl)openBtnEl.addEventListener('click',function(){
-        setTimeout(apiSyncUploadName,60);
-    });
+    window.addEventListener('cbnote:file-loaded',apiOnFileLoaded);
     const stEl=document.getElementById('apiUploadSourceType');
     if(stEl)stEl.addEventListener('change',apiSyncSourceRow);
     apiSyncSourceRow();
@@ -4644,7 +4683,6 @@ async function doExportRedstone(kind){
 const DEFAULT_API_BASE='https://api.c.zero0.asia';
 let apiBase=DEFAULT_API_BASE;
 let apiOnline=null;
-let currentFileOrigin='';
 let apiQuotaTimer=null;
 let apiLastError='';
 let apiLastErrorRaw=null;
@@ -5049,7 +5087,6 @@ function apiPaintPage(page,data,{labelsOnly=false}={}){
                 const sel=window.getSelection&&window.getSelection();
                 if(sel&&String(sel.toString()).trim()!=='')return;
                 const nm=this.getAttribute('data-name');
-                if(nm)apiLastLoadedName=nm;
                 loadSongFromPlaylist(this.dataset.file,this.dataset.type,nm);
                 document.getElementById('playlistModal').classList.add('hidden');
                 document.body.style.overflow='';
@@ -5178,40 +5215,13 @@ function apiToggleSortBar(){
     if(!bar)return;
     bar.style.display=apiMode?'flex':'none';
 }
-let apiUploadNameDirty=false;
-let apiLastLoadedName='';
-function apiSyncUploadName(){
-    const el=document.getElementById('apiUploadName');
-    if(!el)return;
-    if(apiUploadNameDirty)return;
-    const src=String(apiLastLoadedName||originalFileName||'').trim();
-    if(!src)return;
-    let clean=stripFileExt(src);
-    if(!clean||/^\d+$/.test(clean))return;
-    el.value=clean;
-}
-let apiRawHandleFile=null;
-function apiHookFileNameChange(){
-    if(typeof handleFile==='function'&&!apiRawHandleFile){
-        apiRawHandleFile=handleFile;
-        handleFile=function(arrayBuffer,fileType){
-            apiSyncUploadName();
-            const ret=apiRawHandleFile.apply(this,arguments);
-            apiSyncUploadName();
-            apiUpdateUploadBox();
-            return ret;
-        };
-    }
-    const fileInput=document.getElementById('fileInput');
-    if(fileInput&&!fileInput.__apiNameHooked){
-        fileInput.__apiNameHooked=true;
-        fileInput.addEventListener('change',function(){
-            apiLastLoadedName='';
-            currentFileOrigin='local';
-            apiUpdateUploadBox();
-            Promise.resolve().then(apiSyncUploadName);
-        });
-    }
+// 只有实际换曲才重置草稿，不监听文件选择、统计区重绘或 MIDI 重新对齐。
+function apiOnFileLoaded(){
+    const name=originalFileName.trim();
+    document.getElementById('apiUploadName').value=/^\d+$/.test(name)?'':name;
+    document.getElementById('apiUploadStatus').textContent='';
+    apiResetRights();
+    apiUpdateUploadBox();
 }
 // W.3 分页/搜索接管
 async function apiOrFallbackLoad(){
@@ -5471,7 +5481,8 @@ async function apiUploadCurrentSong(){
             || String(originalFileName||'').trim()
             || String(currentSongName||'').trim()
             || 'upload';
-        const songName=stripFileExt(rawName)||'upload';
+        // 默认名称已经去过一次文件后缀，例如 A.mix.mid 对应 A.mix.cbnd。
+        const songName=rawName===originalFileName?rawName:stripFileExt(rawName)||'upload';
         const rights=apiReadRights();
         // W.5 上传前预检：本地算 sha256 先问服务端
         setStatus('<span style="color:var(--text-muted);">'+t("3324")+'</span>');

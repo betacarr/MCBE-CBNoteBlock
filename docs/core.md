@@ -38,12 +38,13 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 ### 输入与返回值
 
 - `parseScore(arrayBuffer, fileType, { enableSnap = true } = {})` 接受 `midi`、`nbs`、`cbnd`。返回 `notes`、`songLength`、`tempo`、`timePerTick`、`songName`、`songAuthor`、`loop`，保留解析器的其他元数据。音符至少有 `tick`、`key`、`instrument`、`velocity`。MIDI 的 `tempo` 用来对齐触发点，播放仍为每 tick 50 ms。NBS 和 CBND 按正数速度计算 `1000 / tempo`，否则用 50 ms。
+- `validateScore(score)` 在提交前检查非空曲谱、可用时长和每个音符的 tick、音高、乐器及力度，成功返回原对象。`parseScore` 保留对空谱的解析能力。MIDI 读取严格限制在各轨道范围内，截断的事件、超过四字节的变长数、零分辨率等会被拒绝。
 - `loop` 为 `null` 或 `{enabled: true, startTick, totalLoops, songLength}`。命令编译和文件编码均需要显式传入。循环指令有 `isLoop`、`loopStart`、`loopEnd`、`loopThreshold`、`totalLoops`，其 `ticks` 为空。页面根据这些字段翻译标题。
 - `compileScore(notes, options = {}, previousPrepared)` 返回 `{prepared, name, resetCmd, cycleCmd, chainCmds}`。每条指令含 `cmd`、从 1 开始的 `seq`、`ticks`、`tickCount`、音高和乐器信息。索引和播放游标使用从 0 开始的原始 tick。指令正文的目标分数保留各平台原有偏移规则。
 - `prepareNotes(notes, options, previousPrepared)` 返回 `sourceNotes`、`platform`、`octaveShift`、`previewNotes`、`effectiveOctaveShift`、`groups`。基岩版直接借用源音符，在播放和写指令时移调。Java 先移调，再把音高按八度折入 42–66，试听时的有效移调为 0。
 - `compilePrepared(prepared, options)` 用已准备好的分组生成 `{name, resetCmd, cycleCmd, chainCmds}`。传入的平台或移调与准备结果矛盾时抛出 `TypeError`。需要切换二者时用上例的 `compileScore`。
 - `indexNotesByTick(notes)` 与 `indexCommandsByTick(chainCmds)` 分别返回 `Map<tick, 音符[]>` 和 `Map<tick, 从 0 开始的指令下标[]>`。同一 tick 可以点亮多条指令。
-- 文件错误可按 `error.code` 展示文案。现有代码有 `FILE_TYPE`、`NBS_PARSE`、`NBS_EMPTY`、`CBND_START`、`CBND_EOF`、`WAV_NO_SAMPLES`、`WAV_EMPTY`、`WAV_TOO_LONG`。MIDI 的底层错误仍可读取 `error.message`。
+- 文件错误可按 `error.code` 展示文案。现有代码有 `FILE_TYPE`、`SCORE_EMPTY`、`INVALID_SCORE`、`MIDI_INVALID`、`NBS_PARSE`、`NBS_EMPTY`、`CBND_START`、`CBND_EOF`、`WAV_NO_SAMPLES`、`WAV_EMPTY`、`WAV_TOO_LONG`。MIDI 的底层错误仍可读取 `error.message`。
 
 | 编译选项 | 默认值 | 约定 |
 | --- | --- | --- |
@@ -70,7 +71,7 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 | --- | --- |
 | `generateCommands(groups, octaveShift, harpOnly, customSoundKey, enableVelocity)` | 保留五个参数，末尾增传 `{scoreboardName, loop}`。省略时使用 `t` 和无循环。 |
 | `generateJavaCommands(groups, octaveShift, harpOnly, enableVelocity)` | 保留四个参数，末尾同样增传 `{scoreboardName, loop}`。两种生成器都在 `cycleCmd, chainCmds` 之外返回 `name, resetCmd`。 |
-| `renderResults(notes, songLength, songName, octaveShift, harpOnly, timePerTick, customSoundKey)` | 原签名作为页面兼容入口。导入新曲时重置播放和进度。新代码通过 `loadScore` 统一导入，再调用 `renderScore(notes, songLength, songName, timePerTick, options)`。 |
+| `renderResults(notes, songLength, songName, octaveShift, harpOnly, timePerTick, customSoundKey)` | 原签名作为页面兼容入口。导入新曲时重置播放和进度。新代码通过 `loadScore` 统一导入，再调用 `renderScore(notes, songLength, songName, timePerTick, options, compiled?)`，传入预编译结果只渲染一次。 |
 | `updateRenderAndRestoreState()` | 原签名。只处理影响编译的参数。语言切换改走 `refreshLanguageUI()`。 |
 | `generateChainCmdsForPlatform(targetPlatform)` | 单参数调用不变。可额外传完整 `options` 快照，平台始终服从第一个参数，返回指令数组。 |
 | `getExportData(targetPlatform)` | 签名及返回的 `{name, resetCmd, cycleCmd, chainCmds}` 不变。可能借用预览或上次跨平台结果，禁止原地编辑。 |
@@ -88,6 +89,28 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 
 - `foldKeysInPlace(items, lo, hi)`、`normalizeCmdKeyRange(cmds, lo, hi)` 和 `normalizeNbsKeyRange(notes, loByte, hiByte)` 的调用方直接使用编码器，写出时用局部变量按八度折叠。
 - `cmdLayoutTotal(chainCmds)` 改用 `buildCommandLayout(compiled, options).total`。`cmdLayoutHeightWarn(layout, chainCmds)` 改用 `updateBlockLayoutHint()` 读取实际目标平台的高度，切换语言只调用 `renderBlockLayoutHint()`。
+
+## 文件选择与提交
+
+`beginFileLoad()` 在用户选择文件、点曲库歌曲或开始解析分享链接时创建请求标识。所有异步入口都需要在读取之前取得它。发起下一次请求会尝试取消前一次读取。即使底层不支持取消，旧请求的结果、错误和延迟播放也会失效。最新请求失败时仍保留上次成功导入的曲谱。
+
+`handleFile(buffer, type, fileName = 'song', load?, localFile?)` 保留原来两个必选参数。原版文件选择器还传原文件名、请求标识与 `File`。在线入口 `loadAndParseBuffer(buffer, type, fileName, origin, autoPlay, options?)` 保留原五参数调用，第六参可提供 `{load, songId, shareParams}`。`origin` 为 `online` 时请显式传 ID，缺省时仅从下载地址推断，无法推断则清空。`autoPlay === false` 关闭延时播放。两个入口都返回是否成功提交。
+
+```js
+const load = beginFileLoad();
+try {
+    const response = await fetch(url, { signal: load.signal });
+    if (!response.ok) throw Error(String(response.status));
+    const buffer = await response.arrayBuffer();
+    loadAndParseBuffer(buffer, 'cbnd', name, 'online', false, { load, songId });
+} catch (error) {
+    failFileLoad(load, error.message);
+}
+```
+
+`loadScore` 在局部准备参数，调用 `parseMusicBuffer` 解析和验证，使用候选曲谱的循环信息编译指令。`applyMusicFile` 复核请求标识后同步替换身份、字节、音符、元数据和循环，清理上首曲谱的分享与布局状态，使用已编译的结果更新播放和指令视图。分享参数也在此时写入控件。失败仅显示错误并恢复原文件选择。浏览器无法回填 `FileList` 时，清空文件选择框，导出和投稿仍使用已提交文件。
+
+成功换曲在 `window` 触发一次 `cbnote:file-loaded`，`event.detail` 为 `{origin, name, id}`，其中 `name` 已去掉文件后缀。监听者据此更新投稿名称、来源和授权草稿。`processMidi(buffer, enableSnap)` 对同一缓冲区重新对齐时保留文件身份、分享信息和草稿，不发换曲事件。
 
 ## 刷新和缓存的边界
 
@@ -108,8 +131,8 @@ console.log(view.name, byTick.get(7), renamed.cycleCmd, bytes.length);
 ## 对接其他界面和曲库
 
 1. Studio 可直接加载 `core.js`，保留自己的 DOM、文案、播放时钟和用户进度。把源曲谱、编译选项、上次 `prepared` 分开保存。视图按 `previewNotes` 引用决定是否重建试听索引，按新 `chainCmds` 更新高亮。跨平台导出始终从 `score.notes` 开始。
-2. 曲库分支继续管理网络、缓存、分页、重试、投稿表单和查重。取得字节后调用原页面 `loadAndParseBuffer(arrayBuffer, fileType, fileName, origin, autoPlay)`，`origin` 为 `online` 时保留歌曲 ID，`autoPlay === false` 时不自动播放。本地入口 `handleFile(arrayBuffer, fileType)` 与它共用 `loadScore`。投稿前调用 `apiBuildCBNDBytes()`，该函数本身不发送请求。
-3. 曲库的 `apiHookFileNameChange` 仍由原页面初始化，本分支没有拆分客户端。后续若移除运行时包装，请在导入成功处显式同步文件名和投稿状态。保留 `refreshLibraryLabels()` 的无请求行为。当前 `apiPaintPage(page, data, {labelsOnly: true})` 只重画缓存内容，不改翻页控件。
+2. 曲库分支继续管理网络、缓存、分页、重试、投稿表单和查重。复用前述请求标识和成功通知，避免再包装 `handleFile` 或监听文件选择、统计区 DOM 变化来推断新曲谱。对接时只保留一套导入入口和一个 `apiOnFileLoaded` 监听者。
+3. 投稿前调用 `apiBuildCBNDBytes()`，该函数本身不发送请求。保留 `refreshLibraryLabels()` 的无请求行为。当前 `apiPaintPage(page, data, {labelsOnly: true})` 只重画缓存内容，不改翻页控件。
 4. 集成时先合并源文件和测试，再运行 `npm run build` 生成发布页。无需手工合并压缩脚本。不要把原页面的同名计算函数复制回第二个脚本。
 
 ## 兼容范围

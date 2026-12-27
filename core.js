@@ -26,6 +26,19 @@ function parseScore(arrayBuffer,fileType,{enableSnap=true}={}){
     };
 }
 
+// 原始解析器仍可返回空谱。提交到页面前要求至少有一个可播放的音符。
+function validateScore(score){
+    if(!Array.isArray(score?.notes)||!score.notes.length)throw new ScoreError('SCORE_EMPTY','No notes');
+    if(!Number.isSafeInteger(score.songLength)||score.songLength<=0||
+        !Number.isFinite(score.timePerTick)||score.timePerTick<=0||
+        score.notes.some(n=>!n||!Number.isSafeInteger(n.tick)||n.tick<0||n.tick>=score.songLength||
+            !Number.isSafeInteger(n.key)||!Number.isSafeInteger(n.instrument)||n.instrument<0||
+            !Number.isInteger(n.velocity)||n.velocity<0||n.velocity>127)){
+        throw new ScoreError('INVALID_SCORE','Invalid score');
+    }
+    return score;
+}
+
 // B MIDI 解析器
 // B.1 MIDI 二进制解析
 class midiParser{
@@ -33,50 +46,54 @@ class midiParser{
         const u8=new Uint8Array(buffer);
         const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
         if(u8[0]!==0x4D||u8[1]!==0x54||u8[2]!==0x68||u8[3]!==0x64)throw new Error('Missing MThd');
+        if(u8.length<14||dv.getUint32(4,false)<6)throw new ScoreError('MIDI_INVALID','Invalid MIDI header');
         const trackCount=dv.getUint16(10,false);
         const timeDivision=dv.getUint16(12,false);
         let tracks=[];
         let tempoEvents=[];
-        let offset=14;
+        let offset=8+dv.getUint32(4,false);
+        if(!timeDivision||offset>u8.length)throw new ScoreError('MIDI_INVALID','Invalid MIDI header');
         for(let t=0;t<trackCount;t++){
             if(u8[offset]!==0x4D||u8[offset+1]!==0x54||u8[offset+2]!==0x72||u8[offset+3]!==0x6B)throw new Error(`MTrk missing at track ${t}`);
+            if(offset+8>u8.length)throw new ScoreError('MIDI_INVALID','Truncated track header');
             const trackLen=dv.getUint32(offset+4,false);
             const start=offset+8;
             const end=start+trackLen;
+            if(end>u8.length)throw new ScoreError('MIDI_INVALID','Truncated MIDI track');
             let ptr=start;
             let events=[];
             let absTick=0;
             let runningStatus=null;
             while(ptr<end){
-                let delta=0,shift=0,b;
-                do{b=u8[ptr++];delta=(delta<<7)|(b&0x7F);shift+=7;}while(b&0x80);
-                absTick+=delta;
-                if(ptr>=end)break;
+                const delta=this._readVarInt(u8,ptr,end);
+                ptr+=delta.len;
+                absTick+=delta.value;
+                if(ptr>=end)throw new ScoreError('MIDI_INVALID','Missing MIDI event');
                 let status=u8[ptr];
                 if(status<0x80){
                     if(runningStatus===null)throw new Error('Running status without previous');
                     status=runningStatus;
                 }else{ptr++;runningStatus=status;}
-                if(status===0xFF){
-                    const metaType=u8[ptr++];
-                    const len=this._readVarInt(u8,ptr);
-                    ptr+=len.len;
-                    ptr+=len.value;
+                if(status===0xFF||status===0xF0||status===0xF7){
+                    const metaType=status===0xFF?u8[ptr++]:null;
+                    const len=this._readVarInt(u8,ptr,end);
+                    ptr+=len.len+len.value;
+                    if(ptr>end)throw new ScoreError('MIDI_INVALID','Truncated MIDI event');
                     if(metaType===0x51){
+                        if(len.value!==3)throw new ScoreError('MIDI_INVALID','Invalid tempo length');
                         const dataPtr=ptr-len.value;
                         let tempo=0;
                         for(let i=0;i<3;i++)tempo=(tempo<<8)|u8[dataPtr+i];
+                        if(!tempo)throw new ScoreError('MIDI_INVALID','Invalid tempo');
                         tempoEvents.push({tick:absTick,tempo});
                     }
                     continue;
                 }
-                if(status===0xF0||status===0xF7){
-                    const len=this._readVarInt(u8,ptr);
-                    ptr+=len.len+len.value;
-                    continue;
-                }
                 if(status>=0x80&&status<0xF0){
                     const type=status>>4;
+                    const size=type===0xC||type===0xD?1:2;
+                    if(ptr+size>end||u8[ptr]>=128||(size===2&&u8[ptr+1]>=128))
+                        throw new ScoreError('MIDI_INVALID','Invalid MIDI channel event');
                     const channel=status&0x0F;
                     if(type===0x8||type===0x9){
                         const note=u8[ptr++];
@@ -86,11 +103,8 @@ class midiParser{
                     }else if(type===0xC){
                         const program=u8[ptr++];
                         events.push({tick:absTick,type:'programChange',channel:channel,program:program});
-                    }else if(type===0xA)ptr+=2;
-                    else if(type===0xB)ptr+=2;
-                    else if(type===0xD)ptr+=1;
-                    else if(type===0xE)ptr+=2;
-                }else ptr++;
+                    }else ptr+=size;
+                }else throw new ScoreError('MIDI_INVALID','Invalid MIDI status');
             }
             tracks.push(events);
             offset=end;
@@ -98,10 +112,14 @@ class midiParser{
         tempoEvents.sort((a,b)=>a.tick-b.tick);
         return{trackCount,timeDivision,tracks,tempoEvents};
     }
-    static _readVarInt(u8,offset){
-        let val=0,len=0,b;
-        do{b=u8[offset+len];val=(val<<7)|(b&0x7F);len++;}while(b&0x80);
-        return{value:val,len};
+    static _readVarInt(u8,offset,end){
+        let value=0;
+        for(let len=1;len<=4&&offset<end;len++){
+            const b=u8[offset++];
+            value=(value<<7)|(b&0x7F);
+            if(!(b&0x80))return{value,len};
+        }
+        throw new ScoreError('MIDI_INVALID','Invalid MIDI variable-length value');
     }
 }
 function makeTickToSeconds(division,tempoEvents){
@@ -1495,7 +1513,7 @@ function buildRedstoneLayout(notes,options){
 }
 
 var CBNoteCore=Object.freeze({
-    parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
+    parseScore,validateScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
     indexNotesByTick,indexCommandsByTick,buildCommandLayout,buildRedstoneLayout,

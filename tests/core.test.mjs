@@ -280,3 +280,30 @@ test('双平台结构及存档的坐标、朝向、分层边界与前两条指�
         }
     }
 });
+
+test('提交曲谱前验证音符和时长，允许原解析器返回空谱以及旧 CBND 默认速度',()=>{
+    const score=frozen(core.parseScore(bufferOf(pulses(4)),'midi'));
+    assert.equal(core.validateScore(score),score);
+    assert.throws(()=>core.validateScore(core.parseScore(bufferOf(midi([])),'midi')),{code:'SCORE_EMPTY'});
+    for(const field of [{tick:-1},{tick:score.songLength},{tick:0.1},{key:NaN},{velocity:-1},
+        {instrument:-1},{velocity:128}]){
+        assert.throws(()=>core.validateScore({...score,notes:[{...score.notes[0],...field}]}),{code:'INVALID_SCORE'});
+    }
+    for(const field of [{timePerTick:0},{songLength:Infinity}]){
+        assert.throws(()=>core.validateScore({...score,...field}),{code:'INVALID_SCORE'});
+    }
+    const legacy=bufferOf([0,...cbnd.subarray(1)]);
+    assert.equal(core.validateScore(core.parseScore(legacy,'cbnd')).timePerTick,50);
+});
+
+test('截断轨道和事件、非法变长数或零分辨率不能导入部分 MIDI',()=>{
+    const good=pulses(4);
+    const cutEvent=good.subarray(0,-5);
+    cutEvent.writeUInt32BE(cutEvent.length-22,18);
+    const partial=Array.from(pulses(1).subarray(22,-4));
+    for(const file of [pulses(4).subarray(0,-4),cutEvent,midi(partial,0),
+        midi([...partial,0,255,1,127]),midi([...partial,0,240,7]),
+        midi([...partial,0,144,200,23]),midi([...partial,128,128,128,128,0,144,66,100])]){
+        assert.throws(()=>core.parseScore(bufferOf(file),'midi'),{code:'MIDI_INVALID'});
+    }
+});
