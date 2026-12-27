@@ -266,3 +266,31 @@ for(const file of ['dev.html','index.html','classic/dev.html','classic/index.htm
         assert.deepEqual([checks,posts],[[],[]]);
     });
 }
+
+for(const file of ['dev.html','index.html']){
+    test(file+' 下一帧前的连续镜头缩放可叠加，复位时清空待处理输入',async t=>{
+        const {page}=await start(t,file);
+        await input(page,pulses(8));
+        await page.waitForSelector('#scene:visible');
+        const observed=await page.evaluate(async()=>{
+            const project=cameraFrame,canvas=document.querySelector('#scene');
+            let current;
+            window.cameraFrame=(cam,...args)=>{current=cam;return project(cam,...args);};
+            const tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+            const press=key=>canvas.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+            const reset=()=>document.querySelector('#fit').click();
+            reset();press('=');press('=');
+            await tick();await tick();
+            const twice=current.zoom;
+            reset();press('=');press('f');
+            await tick();await tick();
+            const fit=current.zoom;
+            reset();document.querySelector('#zoomOut').click();
+            await tick();await tick();
+            const button=current.zoom;
+            window.cameraFrame=project;
+            return {twice,fit,button};
+        });
+        assert.deepEqual(observed,{twice:1.5625,fit:1,button:1/1.28});
+    });
+}

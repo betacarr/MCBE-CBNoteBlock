@@ -5151,7 +5151,7 @@ function createStructureView(isStale,materials){
     if(!render)render=makeCanvasRenderer(canvas.getContext('2d'));
     const empty={blocks:[],boxes:[],ticks:new Map(),min:[0,0,0],max:[12,3,16]};
     const cam={yaw:0,pitch:0,perspective:false,zoom:1,panX:0,panY:0,fit:0};
-    let layout=null,geo=empty,frame=null,raf=0,hover=-1,lastTick=null,active=new Set();
+    let layout=null,geo=empty,frame=null,pendingZoom=null,raf=0,hover=-1,lastTick=null,active=new Set();
     let mode='',prevSize='',noteTimer=0,drawTime=0,pickingTimer=0;
     function notify(key){
         message.textContent=key?t(key):'';
@@ -5160,7 +5160,7 @@ function createStructureView(isStale,materials){
         message.hidden=!key;
     }
     function setCamera(reset=true){
-        target=null;
+        target=null;pendingZoom=null;
         const a=el('camera').value;
         cam.perspective=a==='perspective';
         if(reset){
@@ -5270,6 +5270,12 @@ function createStructureView(isStale,materials){
         }
         const firstFrame=!frame;
         frame=cameraFrame(cam,geo,width,height,rect);
+        if(pendingZoom){
+            const {factor,x,y}=pendingZoom;
+            pendingZoom=null;
+            applyZoom(factor,x,y);
+            frame=cameraFrame(cam,geo,width,height,rect);
+        }
         // 新几何的坐标投影就绪后，再将跟随目标移到这一版的发声方块。
         if(firstFrame&&follow.checked)focusCurrent();
         const ground=el('groundToggle').checked;
@@ -5321,12 +5327,18 @@ function createStructureView(isStale,materials){
         if(follow.checked)focusCurrent();
         else setCamera(false);
     });
-    function zoom(factor,x=frame?.rect.x,y=frame?.rect.y){
-        if(!frame||!cam.fit)return;
+    // 切换视角、窗口缩放后，下一帧才有正确的投影中心和适配比例。
+    function zoom(factor,x,y){
+        endFollow();hideTip();
+        if(frame&&cam.fit)applyZoom(factor,x,y);
+        else pendingZoom={factor:(pendingZoom?.factor??1)*factor,x,y};
+        request();
+    }
+    function applyZoom(factor,x=frame.rect.x,y=frame.rect.y){
         const next=clamp(cam.zoom*factor,.15,Math.max(5,280/cam.fit)),k=next/cam.zoom;
-        cam.panX+=(x-frame.ox)*(1-k);
-        cam.panY+=(y-frame.oy)*(1-k);
-        cam.zoom=next;endFollow();hideTip();request();
+        cam.panX+=(x-frame.rect.x-cam.panX)*(1-k);
+        cam.panY+=(y-frame.rect.y-cam.panY)*(1-k);
+        cam.zoom=next;
     }
     function orbit(x,y){
         endFollow();
