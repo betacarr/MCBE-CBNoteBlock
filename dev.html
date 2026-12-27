@@ -1244,11 +1244,8 @@ function ensureAudioChain(){
 }
 // F.2 合成音符播放
 async function playNoteSynthesizer(note){
-    const soundName=getSoundFileName(note.instrument,previewHarpOnly);
-    const shiftedKey=note.key+(cachedOctaveShift*12);
-    const baseMidi=54;
-    const playbackRate=Math.pow(2,(shiftedKey-baseMidi)/12);
-    const volume=previewVolume*(note.velocity/100);
+    const {soundName,playbackRate,gain:noteGain}=previewNoteParams(note,cachedOctaveShift,previewHarpOnly);
+    const volume=previewVolume*noteGain;
     const buffer=await loadSample(soundName);
     if(!buffer)return;
     const ctx=ensureAudioChain();
@@ -1711,6 +1708,9 @@ function scoreErrorText(error){
         case 'FILE_TYPE':return t("119c");
         case 'NBS_PARSE':return t("ec58")+message;
         case 'NBS_EMPTY':return t("653a");
+        case 'WAV_NO_SAMPLES':return t("4078");
+        case 'WAV_EMPTY':return t("0b94");
+        case 'WAV_TOO_LONG':return t("1348");
         default:return message;
     }
 }
@@ -4075,91 +4075,34 @@ function doExportText(){
 // T.3.1 导出为 NBS（音符工程文件）
 function doExportNBS(){
     if(!currentNotes||currentNotes.length===0){showToast(t("3ce0"),'warn');return;}
-    const src=(previewNotes&&previewNotes.length)?previewNotes:currentNotes;
-    const shift=isFinite(cachedOctaveShift)?(cachedOctaveShift|0):0;
-    const notes=src.map(n=>({tick:n.tick,key:(n.key|0)+shift*12,instrument:n.instrument,velocity:n.velocity}));
+    const notes=previewNotes.length?previewNotes:currentNotes;
     const tempoValue=previewTimePerTick>0?1000/previewTimePerTick:20;
-    const built=buildNBSFile(notes,Math.max(1,previewSongLength),tempoValue,currentLoop,currentSongName,currentSongAuthor,previewHarpOnly);
+    const built=buildNBSFile(notes,Math.max(1,previewSongLength),tempoValue,currentLoop,
+        currentSongName,currentSongAuthor,previewHarpOnly,cachedOctaveShift);
     downloadBinary(built.bytes,`${originalFileName||'song'}.nbs`,'application/octet-stream');
 }
 // T.3.2 导出为 WAV（离线渲染，用内置音源）
 function getWavSampleRate(){
     const el=document.getElementById('wavSampleRate');
-    let v=el?parseInt(el.value,10):48000;
-    if(!isFinite(v))v=48000;
-    if(v<1)v=1;
-    if(v>768000)v=768000;
-    if(el&&String(v)!==el.value)el.value=String(v);
-    return v;
+    const rate=normalizeWavSampleRate(el?.value);
+    if(el&&el.value!==String(rate))el.value=String(rate);
+    return rate;
 }
 async function renderWAVBytes(){
+    // 在第一次异步等待前固定曲谱和参数。更换文件不改变正在导出的声音。
+    const notes=previewNotes.length?previewNotes:currentNotes;
+    const options={
+        sampleRate:getWavSampleRate(),songLength:previewSongLength,timePerTick:previewTimePerTick,
+        octaveShift:cachedOctaveShift,harpOnly:previewHarpOnly,
+        onProgress:wavProgress,yieldControl:()=>new Promise(resolve=>setTimeout(resolve,0))
+    };
     await preloadAllSamples();
-    let srcRate=0;
-    for(const nm of SAMPLE_NAMES){const b=sampleBuffers[nm];if(b){srcRate=b.sampleRate;break;}}
-    if(!srcRate)throw new Error(t("4078"));
-    const sampleRate=getWavSampleRate();
-    const src=(previewNotes&&previewNotes.length)?previewNotes:currentNotes;
-    const secPerTick=(previewTimePerTick>0?previewTimePerTick:50)/1000;
-    const shift=isFinite(cachedOctaveShift)?(cachedOctaveShift|0):0;
-    const items=[];
-    let endSec=Math.max(1,previewSongLength)*secPerTick;
-    for(const n of src){
-        const buf=sampleBuffers[getSoundFileName(n.instrument,previewHarpOnly)];
-        if(!buf)continue;
-        const playRate=Math.pow(2,((n.key|0)+shift*12-54)/12);
-        const startSec=(n.tick|0)*secPerTick;
-        const bufRate=buf.sampleRate||srcRate;
-        const step=playRate*bufRate/sampleRate;
-        const durSec=buf.duration/playRate;
-        items.push({buf:buf,step:step,gain:Math.max(0,(n.velocity===undefined?100:n.velocity)/100),startSec:startSec});
-        if(startSec+durSec>endSec)endSec=startSec+durSec;
+    const samples={};
+    for(const name of SAMPLE_NAMES){
+        const buf=sampleBuffers[name];
+        if(buf)samples[name]={data:buf.getChannelData(0),sampleRate:buf.sampleRate};
     }
-    if(items.length===0)throw new Error(t("0b94"));
-    const frames=Math.max(1,Math.ceil(endSec*sampleRate));
-    if(frames>40000000)throw new Error(t("1348"));
-    const mix=new Float32Array(frames);
-    const report=typeof wavProgress==='function'?wavProgress:null;
-    if(report)report(0.05);
-    for(let k=0;k<items.length;k++){
-        const it=items[k],srcBuf=it.buf.getChannelData(0),n=srcBuf.length;
-        const start=Math.round(it.startSec*sampleRate);
-        const end=Math.min(frames,start+Math.ceil(n/it.step));
-        let pos=0;
-        for(let o=start;o<end;o++){
-            const ip=pos|0;
-            if(ip>=n)break;
-            const frac=pos-ip;
-            const s0=srcBuf[ip];
-            const s1=(ip+1<n)?srcBuf[ip+1]:0;
-            mix[o]+=(s0+(s1-s0)*frac)*it.gain;
-            pos+=it.step;
-        }
-        if(report&&(k&7)===7)report(0.05+0.65*(k+1)/items.length);
-        if((k&63)===63)await new Promise(r=>setTimeout(r,0));
-    }
-    let peak=0;
-    for(let i=0;i<frames;i++){const a=mix[i]<0?-mix[i]:mix[i];if(a>peak)peak=a;}
-    const norm=peak>1?(1/peak):1;
-    const dataLen=frames*2;
-    const ab=new ArrayBuffer(44+dataLen);
-    const dv=new DataView(ab);
-    const ws=(off,s)=>{for(let i=0;i<s.length;i++)dv.setUint8(off+i,s.charCodeAt(i));};
-    ws(0,'RIFF');dv.setUint32(4,36+dataLen,true);ws(8,'WAVE');
-    ws(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);
-    dv.setUint32(24,sampleRate,true);dv.setUint32(28,sampleRate*2,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);
-    ws(36,'data');dv.setUint32(40,dataLen,true);
-    const out=new Int16Array(ab,44,frames);
-    for(let i=0;i<frames;i++){
-        let x=mix[i]*norm;
-        if(x>0.85)x=0.85+0.15*Math.tanh((x-0.85)/0.15);
-        else if(x<-0.85)x=-0.85-0.15*Math.tanh((-x-0.85)/0.15);
-        let v=Math.round(x*32767);
-        if(v>32767)v=32767;else if(v<-32768)v=-32768;
-        out[i]=v;
-        if(report&&(i&65535)===65535)report(0.7+0.28*(i+1)/frames);
-    }
-    if(report)report(1);
-    return ab;
+    return buildWAVFile(notes,samples,options);
 }
 function wavProgressReset(){
     const f=document.getElementById('wavProgressFill'),txt=document.getElementById('wavProgressText');
@@ -4177,8 +4120,9 @@ async function doExportWAV(){
     const btn=document.getElementById('exportBtn');
     if(btn){btn.disabled=true;btn.dataset.i18n="76ff";btn.textContent=t("76ff");}
     try{
+        const name=originalFileName||'song';
         const ab=await renderWAVBytes();
-        downloadBinary(new Uint8Array(ab),`${originalFileName||'song'}.wav`,'audio/wav');
+        downloadBinary(new Uint8Array(ab),`${name}.wav`,'audio/wav');
     }finally{
         if(btn){btn.disabled=false;btn.dataset.i18n="e863";btn.textContent=t("e863");}
     }

@@ -174,3 +174,30 @@ test('同刻多个高亮、循环空 tick 及试听索引互不覆盖', () => {
     assert.deepEqual(byCommand.get(0),[0]);
     assert.deepEqual(byCommand.get(20),[0]);
 });
+
+test('试听、WAV 和 NBS 使用同一移调和音色，不需要 Web Audio 或页面计时器', async () => {
+    const notes=frozen([{key:54,tick:1,instrument:1,velocity:50}]);
+    assert.deepEqual(core.previewNoteParams(notes[0],1,true),{soundName:'harp',playbackRate:2,gain:0.5});
+    assert.deepEqual(core.previewNoteParams({instrument:2,key:42},0,true),{soundName:'bd',playbackRate:0.5,gain:1});
+    const nbsFile=core.buildNBSFile(notes,4,8,null,'','',true,1);
+    const [note]=core.parseNBS(nbsFile.bytes.buffer).notes;
+    assert.deepEqual([note.instrument,note.key,note.velocity],[0,66,50]);
+    const data=Float32Array.of(0.25,0.5,-0.5,0);
+    const samples=Object.freeze({harp:Object.freeze({data,sampleRate:8})});
+    const progress=[];
+    const options=frozen({sampleRate:8,songLength:4,timePerTick:125,octaveShift:1,harpOnly:true});
+    const bytes=await core.buildWAVFile(notes,samples,{...options,onProgress:p=>progress.push(p)});
+    assert.deepEqual([...new Int16Array(bytes,44)],[0,4096,-8192,0]);
+    assert.deepEqual(progress,[0.05,1]);
+    assert.deepEqual(await core.buildWAVFile(notes,samples,options),bytes);
+    assert.deepEqual([...data],[0.25,0.5,-0.5,0]);
+    assert.equal(notes[0].key,54);
+    let yields=0;
+    const many=Array(128).fill(notes[0]);
+    const withYield=await core.buildWAVFile(many,samples,{...options,yieldControl:async()=>{yields++;}});
+    assert.equal(yields,2);
+    assert.deepEqual(withYield,await core.buildWAVFile(many,samples,options));
+    await assert.rejects(core.buildWAVFile(notes,{}),{code:'WAV_NO_SAMPLES'});
+    await assert.rejects(core.buildWAVFile(notes,samples),{code:'WAV_EMPTY'});
+    await assert.rejects(core.buildWAVFile(notes,samples,{...options,songLength:40000001}),{code:'WAV_TOO_LONG'});
+});

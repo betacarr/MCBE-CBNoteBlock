@@ -408,7 +408,17 @@ const JAVA_KEY_MAX=66;
 function getSoundFileName(instrumentId,harpOnly){return INSTRUMENT_SOUND_MAP[effectiveInstrument(instrumentId,harpOnly)]||"harp";}
 
 // G.1 音高与音符名
-function keyToPitch(key,octaveShift){let shiftedKey=key+(octaveShift*12);return Math.pow(2,(shiftedKey-54)/12).toFixed(6);}
+function notePlaybackRate(key,octaveShift){
+    return Math.pow(2,(key+octaveShift*12-54)/12);
+}
+function keyToPitch(key,octaveShift){return notePlaybackRate(key,octaveShift).toFixed(6);}
+function previewNoteParams(note,octaveShift=0,harpOnly=false){
+    return {
+        soundName:getSoundFileName(note.instrument,harpOnly),
+        playbackRate:notePlaybackRate(note.key,octaveShift),
+        gain:Math.max(0,(note.velocity===undefined?100:note.velocity)/100)
+    };
+}
 function getNoteName(key){
     const names=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
     if(key<0){const noteIndex=((key%12)+12)%12;return names[noteIndex];}
@@ -778,7 +788,7 @@ const NBS_SOUND_TO_INSTRUMENT=(function(){
     for(const[id,name]of Object.entries(INSTRUMENT_SOUND_MAP))m[name]=+id;
     return m;
 })();
-function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,harpOnly=false){
+function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,harpOnly=false,octaveShift=0){
     const bytes=[];
     const u8=v=>{bytes.push(v&0xFF);};
     const i16=v=>{v=Math.max(-32768,Math.min(32767,v|0));bytes.push(v&0xFF,(v>>8)&0xFF);};
@@ -787,7 +797,7 @@ function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,h
     const byTick=new Map();
     let dropped=0;
     for(const n of notes){
-        const key=foldKeyIntoRange(n.key,9,97);
+        const key=foldKeyIntoRange(n.key+octaveShift*12,9,97);
         if(key<9||key>97){dropped++;continue;}
         const instr=NBS_SOUND_TO_INSTRUMENT[getSoundFileName(n.instrument,harpOnly)];
         if(instr===undefined){dropped++;continue;}
@@ -878,6 +888,76 @@ function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,h
     }
     u8(0);
     return{dropped:dropped,bytes:new Uint8Array(bytes)};
+}
+
+// T.3.2 单声道 WAV。音源是 {音色名: {data: Float32Array, sampleRate}}，无需 Web Audio。
+// 调用者可以传入进度和让出执行权的回调。二者都不参与采样与编码。
+function normalizeWavSampleRate(value){
+    const rate=parseInt(value,10);
+    return Number.isFinite(rate)?Math.max(1,Math.min(768000,rate)):48000;
+}
+async function buildWAVFile(notes,samples,options={}){
+    const {songLength=1,timePerTick=50,octaveShift=0,harpOnly=false,onProgress:report,yieldControl}=options;
+    const sampleRate=normalizeWavSampleRate(options.sampleRate);
+    if(!Object.keys(samples).length)throw new ScoreError('WAV_NO_SAMPLES','No audio samples available');
+    const secPerTick=(timePerTick>0?timePerTick:50)/1000;
+    const items=[];
+    let endSec=Math.max(1,songLength)*secPerTick;
+    for(const note of notes){
+        const {soundName,playbackRate,gain}=previewNoteParams(note,octaveShift,harpOnly);
+        const sample=samples[soundName];
+        if(!sample?.data?.length||!(sample.sampleRate>0))continue;
+        const startSec=(note.tick|0)*secPerTick;
+        const step=playbackRate*sample.sampleRate/sampleRate;
+        const durSec=sample.data.length/sample.sampleRate/playbackRate;
+        items.push({data:sample.data,step,gain,startSec});
+        if(startSec+durSec>endSec)endSec=startSec+durSec;
+    }
+    if(!items.length)throw new ScoreError('WAV_EMPTY','No notes with matching audio samples');
+    const frames=Math.max(1,Math.ceil(endSec*sampleRate));
+    if(frames>40000000)throw new ScoreError('WAV_TOO_LONG','Too many audio frames');
+    const mix=new Float32Array(frames);
+    if(report)report(0.05);
+    for(let k=0;k<items.length;k++){
+        const it=items[k],srcBuf=it.data,n=srcBuf.length;
+        const start=Math.round(it.startSec*sampleRate);
+        const end=Math.min(frames,start+Math.ceil(n/it.step));
+        let pos=0;
+        for(let o=start;o<end;o++){
+            const ip=pos|0;
+            if(ip>=n)break;
+            const frac=pos-ip;
+            const s0=srcBuf[ip];
+            const s1=(ip+1<n)?srcBuf[ip+1]:0;
+            mix[o]+=(s0+(s1-s0)*frac)*it.gain;
+            pos+=it.step;
+        }
+        if(report&&(k&7)===7)report(0.05+0.65*(k+1)/items.length);
+        if(yieldControl&&(k&63)===63)await yieldControl();
+    }
+    let peak=0;
+    for(let i=0;i<frames;i++){const a=mix[i]<0?-mix[i]:mix[i];if(a>peak)peak=a;}
+    const norm=peak>1?(1/peak):1;
+    const dataLen=frames*2;
+    const ab=new ArrayBuffer(44+dataLen);
+    const dv=new DataView(ab);
+    const ws=(off,s)=>{for(let i=0;i<s.length;i++)dv.setUint8(off+i,s.charCodeAt(i));};
+    ws(0,'RIFF');dv.setUint32(4,36+dataLen,true);ws(8,'WAVE');
+    ws(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);
+    dv.setUint32(24,sampleRate,true);dv.setUint32(28,sampleRate*2,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);
+    ws(36,'data');dv.setUint32(40,dataLen,true);
+    const out=new Int16Array(ab,44,frames);
+    for(let i=0;i<frames;i++){
+        let x=mix[i]*norm;
+        if(x>0.85)x=0.85+0.15*Math.tanh((x-0.85)/0.15);
+        else if(x<-0.85)x=-0.85-0.15*Math.tanh((-x-0.85)/0.15);
+        let v=Math.round(x*32767);
+        if(v>32767)v=32767;else if(v<-32768)v=-32768;
+        out[i]=v;
+        if(report&&(i&65535)===65535)report(0.7+0.28*(i+1)/frames);
+    }
+    if(report)report(1);
+    return ab;
 }
 
 // V 红石布局。几何计算仅依赖原始音符与显式配置。
@@ -1440,6 +1520,6 @@ var CBNoteCore=Object.freeze({
     parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
-    indexNotesByTick,indexCommandsByTick,buildRedstoneLayout
+    indexNotesByTick,indexCommandsByTick,buildRedstoneLayout,previewNoteParams,buildWAVFile
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;
