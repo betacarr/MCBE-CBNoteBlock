@@ -547,36 +547,54 @@ function generateCommands(groups,octaveShift,harpOnly,customSoundKey,enableVeloc
     }
     return finishCommands(chainCmds,scoreboard,options.loop);
 }
+// 长度检查和最终拼接共用同一套文本片段，包含前导空格与十进制位数。
+const JAVA_COMMAND_LIMIT=31520;
+function javaHead(first,last,sbName){
+    const range=last===undefined?first:first+'..'+last;
+    return `execute as @a[scores={${sbName}=${range}}] at @s`;
+}
+function javaGap(previous,next,sbName){
+    const start=previous+1,end=next-1;
+    if(start>end)return '';
+    return ` unless score @s ${sbName} matches ${start===end?start:start+'..'+end}`;
+}
+function javaTail(sound,pitch,volume){
+    return ` run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+}
 function buildJavaCommand(ticks,sound,pitch,volume,sbName){
-    const sorted=ticks,sbRange=(a,b)=>'@a[scores={'+sbName+'='+a+(b===undefined?'':'..'+b)+'}]';
-    if(sorted.length===1)return `execute as ${sbRange(sorted[0])} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-    const min=sorted[0],max=sorted[sorted.length-1];
-    let continuous=true;
-    for(let i=1;i<sorted.length;i++){if(sorted[i]!==sorted[i-1]+1){continuous=false;break;}}
-    if(continuous)return `execute as ${sbRange(min,max)} at @s run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
-    const gaps=[];
-    for(let i=0;i<sorted.length-1;i++){const gs=sorted[i]+1,ge=sorted[i+1]-1;if(gs<=ge)gaps.push(gs===ge?`unless score @s ${sbName} matches ${gs}`:`unless score @s ${sbName} matches ${gs}..${ge}`);}
-    return `execute as ${sbRange(min,max)} at @s ${gaps.join(' ')} run playsound ${sound} record @s ~ ~ ~ ${volume} ${pitch}`;
+    const parts=[javaHead(ticks[0],ticks.length>1?ticks[ticks.length-1]:undefined,sbName)];
+    for(let i=1;i<ticks.length;i++){
+        const gap=javaGap(ticks[i-1],ticks[i],sbName);
+        if(gap)parts.push(gap);
+    }
+    parts.push(javaTail(sound,pitch,volume));
+    return parts.join('');
 }
 function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,options={}){
     const scoreboard=scoreboardCommands(options.scoreboardName);
     const sbName=scoreboard.name;
-    const MAX_LEN=31520;
     const chainCmds=[];
     for(const data of commandGroups(groups,harpOnly,enableVelocity,octaveShift)){
-        const uniqueTicks=data.ticks;
-        const soundName=JAVA_SOUND_MAP[data.instrument]||'harp',sound=`minecraft:block.note_block.${soundName}`,pitch=keyToPitch(data.key,0),volume=data.volumeScale.toFixed(2);
-        let i=0;
-        while(i<uniqueTicks.length){
-            let j=i,bestJ=i;
-            while(j<uniqueTicks.length){
-                const seg=uniqueTicks.slice(i,j+1),cmd=buildJavaCommand(seg,sound,pitch,volume,sbName);
-                if(cmd.length>MAX_LEN&&j>i)break;
-                bestJ=j;j++;
+        const {instrument,key,ticks}=data;
+        const instrumentName=JAVA_SOUND_MAP[instrument]||'harp';
+        const sound='minecraft:block.note_block.'+instrumentName;
+        const pitch=keyToPitch(key,0),volume=data.volumeScale.toFixed(2);
+        const tailLength=javaTail(sound,pitch,volume).length;
+        // 每段至少包含一个 tick。只累计新增的间隙，换段后丢弃跨段间隙。
+        for(let i=0;i<ticks.length;){
+            let end=i+1,gapLength=0;
+            while(end<ticks.length){
+                gapLength+=javaGap(ticks[end-1],ticks[end],sbName).length;
+                if(javaHead(ticks[i],ticks[end],sbName).length+gapLength+tailLength>JAVA_COMMAND_LIMIT)break;
+                end++;
             }
-            const segTicks=uniqueTicks.slice(i,bestJ+1),cmd=buildJavaCommand(segTicks,sound,pitch,volume,sbName);
-            chainCmds.push({seq:0,noteName:getNoteName(data.key),shiftedNoteName:getNoteName(data.key),instrument:data.instrument,instrumentName:soundName,key:data.key,pitch:pitch,sound:sound,ticks:segTicks,tickCount:segTicks.length,cmd:cmd});
-            i=bestJ+1;
+            const segment=ticks.slice(i,end);
+            chainCmds.push({
+                seq:0,noteName:getNoteName(key),shiftedNoteName:getNoteName(key),
+                instrument,instrumentName,key,pitch,sound,ticks:segment,tickCount:segment.length,
+                cmd:buildJavaCommand(segment,sound,pitch,volume,sbName)
+            });
+            i=end;
         }
     }
     return finishCommands(chainCmds,scoreboard,options.loop);

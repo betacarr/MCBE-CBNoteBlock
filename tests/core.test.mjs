@@ -126,3 +126,22 @@ test('基岩版连号压缩、同刻去重及启用力度后的分桶', () => {
     assert.deepEqual(split.chainCmds.map(c => c.ticks),[[0],[0,1,2,5,8,9]]);
     assert.equal(core.compileScore([]).chainCmds.length,0);
 });
+
+test('Java 恰好达到 31520 字符仍留在本段，下一 tick 开启新段', () => {
+    const ticks = Array.from({length:1150},(_,i) => 2*i+1);
+    const group = frozen([{ticks,key:54,instrument:0}]);
+    const scoreboardName = 'a'.repeat(14);
+    const {chainCmds} = core.generateJavaCommands(group,0,false,false,{scoreboardName});
+    assert.deepEqual(chainCmds.map(c => [c.tickCount,c.cmd.length]),[[727,31520],[423,18699]]);
+    assert.deepEqual(chainCmds.flatMap(c => c.ticks),ticks);
+    assert.match(chainCmds[1].cmd,/aaaaaaaaaaaaaa=1455\.\.2299/);
+    assert.doesNotMatch(chainCmds[1].cmd,/matches 1454 /);
+    assert.ok(core.buildJavaCommand(ticks.slice(0,728),chainCmds[0].sound,'1.000000','1.00',scoreboardName).length>31520);
+});
+
+test('连续长序列无间隙且无需展开为函数参数', () => {
+    const ticks = Array.from({length:150000},(_,i) => i);
+    const {chainCmds} = core.generateJavaCommands([{ticks,key:54,instrument:0}],0,false,false);
+    assert.equal(chainCmds.length,1);
+    assert.equal(chainCmds[0].cmd,'execute as @a[scores={t=0..149999}] at @s run playsound minecraft:block.note_block.harp record @s ~ ~ ~ 1.00 1.000000');
+});
