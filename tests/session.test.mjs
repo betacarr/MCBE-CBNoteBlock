@@ -113,3 +113,27 @@ test('INT-01 切换 MIDI 映射不会把 CBND 数据当 MIDI 解析',()=>{
     assert.equal(b.score,a.score);
     assert.deepEqual(b.compiled.chainCmds,a.compiled.chainCmds);
 });
+
+test('跨平台编译按确认快照复用，绘制失败不能改变编码来源或污染原来的缓存',()=>{
+    const session=core.createScoreSession();
+    assert.throws(()=>session.encodeCBND(),{code:'SCORE_EMPTY'});
+    const a=local(session,bufferOf(pulses(4)));
+    session.commit(a,()=>assert.throws(()=>session.encodeCBND(),{code:'SCORE_EMPTY'}));
+    assert.equal(session.commandsFor('java'),a.compiled.chainCmds);
+    const bedrock=session.commandsFor('bedrock');
+    const encoded=session.encodeCBND();
+    assert.deepEqual(encoded,core.exportToCBND(bedrock,20));
+    assert.equal(session.commandsFor('bedrock'),bedrock);
+    const b=local(session,bufferOf(pulses(12)));
+    assert.throws(()=>session.commit(b,()=>{
+        assert.equal(session.commandsFor('java'),b.compiled.chainCmds);
+        assert.notEqual(session.commandsFor('bedrock'),bedrock);
+        assert.deepEqual(session.encodeCBND(),encoded);
+        throw Error('draw failed');
+    }),/draw failed/);
+    assert.equal(session.commandsFor('bedrock'),bedrock);
+    assert.deepEqual(session.encodeCBND(),encoded);
+    session.commit(b,()=>{});
+    assert.notDeepEqual(session.encodeCBND(),encoded);
+    assert.equal(core.parseCBND(session.encodeCBND().buffer).notes.length,12);
+});

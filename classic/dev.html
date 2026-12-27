@@ -1597,7 +1597,7 @@ function updateRenderAndRestoreState(){
             importCopiedSet=new Set();
             renderScore(score.notes,score.songLength,currentSongName,score.timePerTick,options,compiled);
         }else{
-            lastCompilation={...lastCompilation,options,prepared:compiled.prepared,alternate:null};
+            lastCompilation={...lastCompilation,options,prepared:compiled.prepared};
             applyCompiledCommands(compiled,false);
         }
         updateBlockLayoutHint();
@@ -2723,30 +2723,8 @@ document.addEventListener('pointerdown',function(e){
     window.prompt=wrap(nativePrompt);
 })();
 // T 导出下拉框与按钮
-// T.1 按目标平台在后台生成指令（不影响页面已渲染数据）
-function generateChainCmdsForPlatform(targetPlatform,options=readCommandOptions(targetPlatform)){
-    if(!currentNotes.length)return [];
-    return compileScore(currentNotes,{...options,platform:targetPlatform||options.platform}).chainCmds;
-}
-// T.2 预览与最近一次跨平台导出各保留一份只读指令，按曲谱引用及全部参数校验。
-function matchesCompilation(snapshot,notes,options){
-    return snapshot&&snapshot.notes===notes&&
-        Object.keys(options).every(key=>snapshot.options[key]===options[key]);
-}
+function visibleCompilation(){return lastCompilation;}
 function currentCommandPlatform(){return document.querySelector('input[name="targetPlatform"]:checked').value;}
-function getExportData(targetPlatform){
-    const options=readCommandOptions(targetPlatform);
-    let chainCmds;
-    if(matchesCompilation(lastCompilation,currentNotes,options)){
-        chainCmds=lastChainCmds;
-    }else if(matchesCompilation(lastCompilation?.alternate,currentNotes,options)){
-        chainCmds=lastCompilation.alternate.chainCmds;
-    }else{
-        chainCmds=generateChainCmdsForPlatform(targetPlatform,options);
-        if(lastCompilation)lastCompilation.alternate={notes:currentNotes,options,chainCmds};
-    }
-    return {...scoreboardCommands(options.scoreboardName),chainCmds};
-}
 // T.3 各导出的具体实现
 // 下载与投稿共用一份编码入口，始终从基岩版分组写出。
 function buildCurrentCBNDBytes(){return scoreCBND();}

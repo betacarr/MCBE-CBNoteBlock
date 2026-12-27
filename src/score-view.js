@@ -40,14 +40,24 @@ function cbndErrorText(err){
         ja:'CBND で保存できる範囲は 0～'+limit+' ティックです。'+first+' は範囲外のため、出力と投稿を停止しました。曲を短くするか、別の形式を選んでください。'
     })[LANG]||'CBND supports ticks 0 to '+limit+'. Tick '+first+' is out of range. Export and upload stopped. Shorten the score or choose another format.';
 }
-// Preview, download and submission share the same clock and the same Bedrock compilation.
+// Both views supply UI options. The session owns the platform-specific compilation cache.
+function matchesCompilation(snapshot,notes,options){
+    return snapshot&&snapshot.notes===notes&&
+        Object.keys(options).every(key=>snapshot.options[key]===options[key]);
+}
+function generateChainCmdsForPlatform(targetPlatform,options=readCommandOptions(targetPlatform)){
+    return scores.commandsFor(targetPlatform,options);
+}
+function getExportData(targetPlatform){
+    const options=readCommandOptions(targetPlatform);
+    const chainCmds=matchesCompilation(visibleCompilation(),currentNotes,options)
+        ?lastChainCmds:generateChainCmdsForPlatform(targetPlatform,options);
+    return {...scoreboardCommands(options.scoreboardName),chainCmds};
+}
 function scoreCBND(){
-    const score=scores.current?.score;
-    if(!score)throw new Error(t("915d"));
-    const cmds=getExportData('bedrock').chainCmds;
-    if(!cmds.length)throw new Error(t("915d"));
+    if(!scores.current)throw new Error(t("915d"));
     try{
-        return CBNoteCore.exportToCBND(cmds,Math.min(255,Math.round(1000/score.timePerTick)),score.loop);
+        return scores.encodeCBND();
     }catch(error){
         if(error.code==='CBND_TICK_RANGE')throw new Error(cbndErrorText(error),{cause:error});
         throw error;
@@ -55,7 +65,7 @@ function scoreCBND(){
 }
 function apiBuildCBNDBytes(){return scoreCBND();}
 async function doExportCBND(){
-    try{downloadCBND(scoreCBND(),originalFileName+'.cbnd');}
+    try{downloadCBND(scoreCBND(),scores.current.file.name+'.cbnd');}
     catch(error){showToast(error.message,'error');}
 }
 

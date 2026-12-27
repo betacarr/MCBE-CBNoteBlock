@@ -1605,6 +1605,30 @@ function createScoreSession(){
         return Object.freeze({...confirmed,load:active,options:settings,
             compiled:compileScore(score.notes,settings,compiled.prepared)});
     }
+    // A view may inspect the candidate during a synchronous render. Encoders always
+    // use the last confirmed snapshot, even if a render callback reads them early.
+    const alternate=new WeakMap();
+    function resolveCommands(snapshot,platform,overrides){
+        if(!snapshot)return [];
+        const {options,compiled,score}=snapshot;
+        const settings={...options,...overrides,platform:platform||options.platform,loop:score.loop};
+        const same=other=>Object.keys(settings).every(key=>other[key]===settings[key]);
+        if(same(options))return compiled.chainCmds;
+        const cached=alternate.get(snapshot);
+        if(cached&&same(cached.settings))return cached.commands;
+        const commands=compileScore(score.notes,settings,compiled.prepared).chainCmds;
+        alternate.set(snapshot,{settings,commands});
+        return commands;
+    }
+    function commandsFor(platform,overrides){
+        return resolveCommands(staged||confirmed,platform,overrides);
+    }
+    function encodeCBND(){
+        if(!confirmed)throw new ScoreError('SCORE_EMPTY','No confirmed score');
+        const {score}=confirmed;
+        const commands=resolveCommands(confirmed,'bedrock');
+        return exportToCBND(commands,Math.min(255,Math.round(1000/score.timePerTick)),score.loop);
+    }
     function commit(candidate,render,rollback){
         if(!candidate||candidate.load!==active)return false;
         if(staged)throw new Error('Nested score commit');
@@ -1624,7 +1648,7 @@ function createScoreSession(){
         }
     }
     return Object.freeze({
-        begin,prepare,reconfigure,commit,
+        begin,prepare,reconfigure,commit,commandsFor,encodeCBND,
         get active(){return active;},
         get current(){return confirmed;},
         get view(){return staged||confirmed;}

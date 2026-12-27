@@ -38,7 +38,8 @@ function apiUploadTitle(value){
 async function apiUploadCurrentSong({signal}={}){
     const button=document.getElementById('apiUploadBtn');
     if(!apiClient||!apiOnline||button.disabled||activeUpload||signal?.aborted)return;
-    if(currentFileOrigin!=='local'||!currentNotes.length||apiDraftFile!==scores.current?.file)return;
+    // Render callbacks must not submit a candidate under the previous file's draft.
+    if(scores.view!==scores.current||currentFileOrigin!=='local'||!currentNotes.length||apiDraftFile!==scores.current?.file)return;
     const controller=typeof AbortController==='function'?new AbortController():null;
     const abort=()=>controller?.abort();
     signal?.addEventListener('abort',abort,{once:true});

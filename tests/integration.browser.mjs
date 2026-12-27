@@ -175,3 +175,44 @@ for(const file of ['dev.html','index.html','classic/dev.html','classic/index.htm
         assert.deepEqual(columns.flat(),Array.from({length:39},(_,i)=>i));
     });
 }
+
+for(const file of ['dev.html','index.html','classic/dev.html','classic/index.html']){
+    test(file+' 同步呈现期间的 CBND 读取只可见上一首已确认的曲谱',async t=>{
+        const {page,checks,posts}=await start(t,file);
+        const studioPage=!file.startsWith('classic/');
+        await input(page,pulses(4),'Before.mid');
+        await page.waitForFunction(()=>currentFile?.name==='Before');
+        if(studioPage)await page.click('#publish');
+        await page.fill('#apiUploadName','Before');
+        await page.selectOption('#apiUploadSourceType','2');
+        await page.selectOption('#apiUploadLicenseType','3');
+        await page.fill('#apiUploadSource','Before Credit');
+        if(studioPage)await page.keyboard.press('Escape');
+        await page.evaluate(studioPage=>{
+            window.beforeBytes=[...apiBuildCBNDBytes()];
+            const target=studioPage?studio:window;
+            const key=studioPage?'prepareView':'wizRender';
+            const render=target[key];
+            target[key]=function(...args){
+                if(scores.view===scores.current)return render.apply(this,args);
+                target[key]=render;
+                render.apply(this,args);
+                window.reentrant={view:scores.view.file.name,confirmed:scores.current.file.name,bytes:[...apiBuildCBNDBytes()]};
+                window.triedSend=apiUploadCurrentSong();
+                throw new Error('draw after preparing candidate');
+            };
+        },studioPage);
+        await input(page,pulses(12),'After.mid');
+        await page.waitForFunction(()=>window.reentrant&&currentFile?.name==='Before');
+        const state=await page.evaluate(async()=>{
+            await window.triedSend;
+            return {read:window.reentrant,before:window.beforeBytes,after:[...apiBuildCBNDBytes()]};
+        });
+        t.diagnostic(JSON.stringify({confirmed:state.read.confirmed,view:state.read.view,expected:state.before.length,
+            observed:state.read.bytes.length,checks:checks.length,posts:posts.map(p=>[p.query.name,p.bytes.length])}));
+        assert.deepEqual(state.read,{view:'After',confirmed:'Before',bytes:state.before});
+        assert.deepEqual(state.after,state.before);
+        assert.deepEqual([checks,posts],[[],[]]);
+        assert.deepEqual(await draft(page),['Before','2','3','Before Credit']);
+    });
+}

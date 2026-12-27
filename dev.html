@@ -3654,18 +3654,11 @@ document.addEventListener('pointerdown',function(e){
     window.prompt=wrap(nativePrompt);
 })();
 // T 导出下拉框与按钮
-// T.1 按目标平台在后台生成指令（不影响页面已渲染数据）
-function generateChainCmdsForPlatform(targetPlatform){
-    if(!currentNotes.length)return [];
-    return compileScore(currentNotes,{...studioOptions(targetPlatform),loop:currentLoop}).chainCmds;
+function readCommandOptions(platform){return {...studioOptions(platform),loop:currentLoop};}
+function visibleCompilation(){
+    return currentGoal()==='cmd'&&scores.view?{notes:currentNotes,options:scores.view.options}:null;
 }
-// T.2 导出时只读取当前指令，跨平台生成的指令不写回页面，避免异步导出覆盖后续改名。
 function currentCommandPlatform(){return document.getElementById('targetPlatform').value;}
-function getExportData(targetPlatform){
-    const currentPlatform=renderPlatform();
-    const chainCmds=currentGoal()==='cmd'&&currentPlatform===targetPlatform?lastChainCmds:generateChainCmdsForPlatform(targetPlatform);
-    return {...getScoreboardCommands(),chainCmds};
-}
 // T.3 各导出的具体实现
 async function doExportWAV(){
     if(!currentNotes||currentNotes.length===0){showToast(t("3ce0"),'warn');return;}
