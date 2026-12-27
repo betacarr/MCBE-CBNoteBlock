@@ -52,6 +52,50 @@ for (const file of ['dev.html','index.html']) {
         }
     });
 
+    if (!baseline) check('播放中切换四种语言和自动检测，不重启时钟、不请求曲库', async page => {
+        await upload(page,nbs,'pulse.nbs');
+        const result = await page.evaluate(() => {
+            const el = id => document.getElementById(id);
+            wizSetFromType('rs_structure_java');
+            seekToTick(7);
+            startPreview();
+            const timer=previewTimer,start=playbackStartTime;
+            const commands=lastChainCmds,index=previewNotesByTick,highlight=chainCmdByTick;
+            const pre=el('cmd-block-0').querySelector('pre');
+            const geometry=getRedstoneGeometry();
+            const row=el('cmd-block-'+(commands.length-1));
+            const wizard=JSON.stringify(WIZ);
+            const samples=[];
+            let requests=0;
+            window.fetch=()=>{ requests++;throw Error('意外的联网操作'); };
+            el('playlistModal').classList.remove('hidden');
+            apiCachePage(1,apiPageSize,{items:[],totalPages:1,total:0},'');
+            apiOnline=true;
+            wavProgress(0.45);
+            resetCalls();
+            for(const lang of ['zh-CN','zh-TW','ja','en','auto']){
+                setLanguage(lang);
+                samples.push({
+                    clock:isPlaying&&previewCurrentTick===7&&previewTimer===timer&&playbackStartTime===start,
+                    retained:commands===lastChainCmds&&index===previewNotesByTick&&highlight===chainCmdByTick&&
+                        pre===el('cmd-block-0').querySelector('pre')&&geometry===redstoneCache.layout,
+                    labels:row.querySelector('b').textContent===t('2b48')&&
+                        el('playBtn').innerText.includes(t('44f9'))&&el('stopBtn').innerText.includes(t('4b7f'))&&
+                        el('wfNoteCount').textContent===t('0cee',{n:4})&&
+                        el('stats').textContent.includes(t('0cee',{n:4}))&&
+                        el('playlistList').textContent===t('9380'),
+                    controls:JSON.stringify(WIZ)===wizard&&el('wavProgressText').textContent==='45%'
+                });
+            }
+            return {samples,requests,calls};
+        });
+        assert.equal(result.requests,0);
+        for (const sample of result.samples) assert.deepEqual(sample,{clock:true,retained:true,labels:true,controls:true});
+        assert.ok(Object.values(result.calls).every(n => n===0));
+        await page.waitForFunction(() => previewCurrentTick!==7);
+        assert.equal(await page.evaluate(() => isPlaying),true);
+    });
+
     check('Java 改名重新分段，标题、时间、正文、复制与高亮同步', async (page,t) => {
         const long = 'abcdefghijklmnop', shorter = long.slice(0,-1);
         await page.check('[name=targetPlatform][value=java]');

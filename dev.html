@@ -930,38 +930,27 @@ function setLanguage(v){
     }catch(_){}
     refreshLanguageUI();
 }
+// 语言变化只刷新已显示的数据。未完成的分批渲染会自动使用最新语言。
 function refreshLanguageUI(){
-    const playBtn=document.getElementById('playBtn');
-    const stopBtn=document.getElementById('stopBtn');
-    if(playBtn&&!playBtn.disabled)playBtn.innerHTML=isPlaying?(ICON_PAUSE+' '+t("44f9")):(ICON_PLAY+' '+t("29ab"));
-    if(stopBtn&&!stopBtn.disabled)stopBtn.innerHTML=ICON_STOP+' '+t("4b7f");
-    if(currentNotes&&currentNotes.length){
-        updateRenderAndRestoreState();
-    }else{
-        const stats=document.getElementById('stats');
-        if(stats)stats.innerHTML=t("3115");
+    document.getElementById('playBtn').innerHTML=isPlaying?(ICON_PAUSE+' '+t("44f9")):(ICON_PLAY+' '+t("29ab"));
+    document.getElementById('stopBtn').innerHTML=ICON_STOP+' '+t("4b7f");
+    if(lastCompilation){
+        if(document.querySelector('#stats .success'))renderScoreStats();
+        const blocks=document.getElementById('chainList').children;
+        for(let i=0;i<blocks.length&&i<lastChainCmds.length;i++)renderCommandLabels(blocks[i],lastChainCmds[i]);
     }
-    if(typeof wizRender==='function')wizRender();
-    if(typeof updateRedstoneInfo==='function')updateRedstoneInfo();
-    if(typeof resizeWaterfall==='function')resizeWaterfall();
-    if(typeof apiRenderStatus==='function')apiRenderStatus(apiMode);
-    if(typeof apiSyncSourceRow==='function')apiSyncSourceRow();
-    if(typeof apiRenderQuotaCountdown==='function')apiRenderQuotaCountdown();
-    if(typeof apiRefreshSortDir==='function')apiRefreshSortDir();
-    if(typeof apiSyncUploadName==='function')apiSyncUploadName();
-    if(typeof updatePlaylistSource==='function'&&apiSourceLabel)updatePlaylistSource(apiSourceLabel);
-    if(typeof renderLatestSongs==='function'&&lastLatestSongs)renderLatestSongs(lastLatestSongs);
-    if(typeof drawImportCanvas==='function')drawImportCanvas();
+    document.getElementById('wfNoteCount').textContent=t("0cee",{n:waterfallAllNotes.length});
+    if(lowPerformanceMode)drawLowPerfMessage();
+    if(!document.getElementById('importModal').classList.contains('hidden'))drawImportCanvas();
+    updateBlockLayoutHint();
+    if(wizTypeValue().startsWith('rs_')&&redstoneCache)renderRedstoneInfo(redstoneCache.layout);
+    if(typeof refreshLibraryLabels==='function')refreshLibraryLabels();
     const annStatus=document.getElementById('annStatus');
     if(annStatus&&typeof annLoaded!=='undefined'&&annLoaded){
         annStatus.textContent=annOffset>0?t("65de",{shown:annOffset,total:annTotal}):'';
     }
     const shareBtnEl=document.getElementById('shareBtn');
-    if(shareBtnEl&&!shareBtnEl.classList.contains('copied'))shareBtnEl.textContent=t("4f85");
-    const plModal=document.getElementById('playlistModal');
-    if(plModal&&!plModal.classList.contains('hidden')&&typeof apiRenderPage==='function'){
-        apiRenderPage(apiCurPage||1).catch(function(){});
-    }
+    if(shareBtnEl?.classList.contains('copied'))shareBtnEl.textContent=t("3887");
 }
 function initLangSelect(){
     const el=document.getElementById('langSelect');
@@ -1515,7 +1504,7 @@ function updateSpeed(){
 function escapeHtml(str){return String(str).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function copyToClipboard(text,btn,block){
     const done=()=>{
-        if(btn&&!btn.classList.contains('copied')){btn.classList.add('copied');btn.innerHTML=`${ICON_CHECK} ${t("8dc2")}`;}
+        if(btn&&!btn.classList.contains('copied')){btn.classList.add('copied');btn.innerHTML=`${ICON_CHECK} <span data-i18n="8dc2">${t("8dc2")}</span>`;}
         if(block&&!block.classList.contains('copied'))block.classList.add('copied');
     };
     const fail=()=>showToast(t("aad6"),'error');
@@ -1581,16 +1570,35 @@ let currentLoop=null;
 let lastChainCmds=[];
 let chainRenderToken=0;
 let preserveChainDom=false;
+function renderCommandLabels(block,c){
+    const detail=block.querySelector('.cmd-detail');
+    const hint=block.lastElementChild;
+    if(c.isLoop){
+        const loopInfo=c.totalLoops>0?t("c3a1",{n:c.totalLoops}):t("faa3");
+        block.querySelector('b').textContent=t("2b48");
+        detail.textContent=`| ${t("8e3c")} | ${loopInfo} | ${t("e60b",{tick:c.loopStart})}`;
+        hint.textContent=t("1227",{end:c.loopEnd,threshold:c.loopThreshold,start:c.loopStart});
+    }else{
+        const times=c.ticks.slice(0,20).join(', ')+(c.ticks.length>20?t("09af",{n:c.tickCount}):'');
+        detail.textContent=`| ${c.instrumentName} (ID=${c.instrument}) | pitch=${c.pitch} | ${t("5bf6",{n:c.tickCount})}`;
+        hint.textContent=t("e93f",{list:times});
+    }
+}
+function fillCommandBlock(block,c,i){
+    block.className='cmd-block';
+    block.id=`cmd-block-${i}`;
+    block.innerHTML=`<div class="cmd-header"><span class="seq-num">#${c.seq}</span><span><b></b></span><span class="cmd-detail" style="color:var(--text-secondary)"></span><button class="copy-btn" data-idx="${i}">${ICON_COPY} <span data-i18n="658f">${t("658f")}</span></button></div><pre></pre><div style="font-size:11px;color:var(--text-secondary)"></div>`;
+    if(!c.isLoop)block.querySelector('b').innerHTML=`${ICON_NOTE} ${c.noteName} → ${c.shiftedNoteName}`;
+    block.querySelector('pre').textContent=c.cmd;
+    renderCommandLabels(block,c);
+}
 function renderChainListChunked(chainCmds){
     const listEl=document.getElementById('chainList');
-    if(preserveChainDom&&listEl.querySelectorAll('.cmd-block').length===chainCmds.length){
-        for(let k=0;k<chainCmds.length;k++){
-            const pre=listEl.querySelector('#cmd-block-'+k+' pre');
-            if(pre)pre.textContent=chainCmds[k].cmd;
-        }
+    const token=++chainRenderToken;
+    if(preserveChainDom&&listEl.children.length===chainCmds.length){
+        for(let i=0;i<chainCmds.length;i++)fillCommandBlock(listEl.children[i],chainCmds[i],i);
         return;
     }
-    const token=++chainRenderToken;
     listEl.innerHTML='';
     const CHUNK=200;
     let i=0;
@@ -1599,16 +1607,8 @@ function renderChainListChunked(chainCmds){
         const frag=document.createDocumentFragment();
         const end=Math.min(i+CHUNK,chainCmds.length);
         for(;i<end;i++){
-            const c=chainCmds[i],div=document.createElement('div');
-            div.className='cmd-block';
-            div.id=`cmd-block-${i}`;
-            if(c.isLoop){
-                const loopInfo=c.totalLoops>0?t("c3a1",{n:c.totalLoops}):t("faa3");
-                div.innerHTML=`<div class="cmd-header"><span class="seq-num">#${c.seq}</span><span><b>${t("2b48")}</b></span><span style="color:var(--text-secondary)">| ${t("8e3c")} | ${loopInfo} | ${t("e60b",{tick:c.loopStart})}</span><button class="copy-btn" data-idx="${i}">${ICON_COPY} ${t("658f")}</button></div><pre>${escapeHtml(c.cmd)}</pre><div style="font-size:11px;color:var(--text-secondary)">${t("1227",{end:c.loopEnd,threshold:c.loopThreshold,start:c.loopStart})}</div>`;
-            }else{
-                const timePreview=c.ticks.slice(0,20).join(', ')+(c.ticks.length>20?t("09af",{n:c.tickCount}):'');
-                div.innerHTML=`<div class="cmd-header"><span class="seq-num">#${c.seq}</span><span><b>${ICON_NOTE} ${c.noteName} → ${c.shiftedNoteName}</b></span><span style="color:var(--text-secondary)">| ${c.instrumentName} (ID=${c.instrument}) | pitch=${c.pitch} | ${t("5bf6",{n:c.tickCount})}</span><button class="copy-btn" data-idx="${i}">${ICON_COPY} ${t("658f")}</button></div><pre>${escapeHtml(c.cmd)}</pre><div style="font-size:11px;color:var(--text-secondary)">${t("e93f",{list:timePreview})}</div>`;
-            }
+            const div=document.createElement('div');
+            fillCommandBlock(div,chainCmds[i],i);
             frag.appendChild(div);
         }
         listEl.appendChild(frag);
@@ -1635,17 +1635,29 @@ function renderResults(notes,songLength,songName,octaveShift,harpOnly,timePerTic
     return renderScore(notes,songLength,songName,timePerTick,options);
 }
 let lastCompilation=null;
+function renderScoreStats(){
+    const {options,notes,instrumentNames,songName}=lastCompilation;
+    const {platform,octaveShift}=options;
+    const name=notes===currentNotes?displaySongName(currentFileType,songName):songName;
+    const durationSec=(previewSongLength/20).toFixed(1);
+    const platformTag=platform==='java'?t("7009"):t("dc3e"),octaveNote=platform==='java'?t("bdf5"):'';
+    const groupCount=lastChainCmds.length-(lastChainCmds.at(-1)?.isLoop?1:0);
+    const loopTag=previewLoopActive()?t("ef33",{tick:currentLoop.startTick}):'';
+    const stats=document.getElementById('stats');
+    stats.removeAttribute('data-i18n');
+    stats.innerHTML=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${escapeHtml(name||'')} | ${t("0cee",{n:notes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:octaveShift})}${octaveNote}${loopTag}</span>`;
+}
 function renderScore(notes,songLength,songName,timePerTick,options){
     if(!notes||notes.length===0)return false;
     wavProgressReset();
-    const {platform,octaveShift:displayOctaveShift}=options;
     const {prepared,cycleCmd,chainCmds}=compileScore(notes,options);
     const {previewNotes:renderNotes,effectiveOctaveShift}=prepared;
-    lastCompilation={notes,options,prepared};
+    const instrumentNames=[...new Set(renderNotes.map(n=>n.instrument))].map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
+    lastCompilation={notes,options,prepared,songName,instrumentNames};
     document.querySelector('#cycleCmd pre').textContent=cycleCmd;
     lastChainCmds=chainCmds;
     buildPreviewIndexes(renderNotes,chainCmds);
-    if(chainCmds.length===0)document.getElementById('chainList').innerHTML='<div class="cmd-block">'+t("fce7")+'</div>';
+    if(chainCmds.length===0)document.getElementById('chainList').innerHTML='<div class="cmd-block" data-i18n="fce7">'+t("fce7")+'</div>';
     else renderChainListChunked(chainCmds);
     previewNotes=renderNotes;
     previewSongLength=songLength;
@@ -1657,11 +1669,8 @@ function renderScore(notes,songLength,songName,timePerTick,options){
     document.getElementById('stopBtn').disabled=true;
     document.getElementById('tickDisplay').innerText=`Tick: 0 / ${songLength}`;
     document.getElementById('progressFill').style.width='0%';
-    const durationSec=(songLength/20).toFixed(1),uniqueInstruments=[...new Set(renderNotes.map(n=>n.instrument))],instrumentNames=uniqueInstruments.map(id=>INSTRUMENT_SOUND_MAP[id]||id).join(', ');
     cachedOctaveShift=effectiveOctaveShift;
-    const platformTag=platform==='java'?t("7009"):t("dc3e"),octaveNote=platform==='java'?t("bdf5"):'';
-    const groupCount=chainCmds.filter(c=>!c.isLoop).length,loopTag=previewLoopActive()?t("ef33",{tick:currentLoop.startTick}):'';
-    document.getElementById('stats').innerHTML=`<span class="success">${ICON_SUCCESS} ${t("38d0")} ${platformTag} | ${songName||''} | ${t("0cee",{n:renderNotes.length})} | ${t("bc5d",{s:durationSec})} | ${t("1eb8",{n:groupCount})} | ${t("0eb1",{list:instrumentNames})} | ${t("91ef",{n:displayOctaveShift})}${octaveNote}${loopTag}</span>`;
+    renderScoreStats();
     ensureAudioChain();
     if(typeof initWaterfall==='function'){initWaterfall(renderNotes,songLength);requestWaterfallDraw();}
     wizRender();
@@ -1964,7 +1973,7 @@ function initWaterfall(notes,songLength){
             return`<span class="legend-item"><span class="legend-dot" style="background:${color};"></span>${name}</span>`;
         }).join('');
         if(uniqueInstruments.length===0)legendEl.innerHTML='<span style="color:var(--text-muted);font-size:11px;">'+t("3a25")+'</span>';
-    }else if(legendEl)legendEl.innerHTML='<span style="color:var(--text-muted);font-size:11px;">'+t("12bd")+'</span>';
+    }else if(legendEl)legendEl.innerHTML='<span data-i18n="12bd" style="color:var(--text-muted);font-size:11px;">'+t("12bd")+'</span>';
     const noteCountEl=document.getElementById('wfNoteCount');
     if(noteCountEl)noteCountEl.textContent=t("0cee",{n:waterfallAllNotes.length});
     drawWaterfall();
@@ -4163,13 +4172,12 @@ function wavProgress(p){
 async function doExportWAV(){
     if(!currentNotes||currentNotes.length===0){showToast(t("3ce0"),'warn');return;}
     const btn=document.getElementById('exportBtn');
-    const oldText=btn?btn.textContent:t("e863");
-    if(btn){btn.disabled=true;btn.textContent=t("76ff");}
+    if(btn){btn.disabled=true;btn.dataset.i18n="76ff";btn.textContent=t("76ff");}
     try{
         const ab=await renderWAVBytes();
         downloadBinary(new Uint8Array(ab),`${originalFileName||'song'}.wav`,'audio/wav');
     }finally{
-        if(btn){btn.disabled=false;btn.textContent=oldText;}
+        if(btn){btn.disabled=false;btn.dataset.i18n="e863";btn.textContent=t("e863");}
     }
 }
 // T.4 导出向导：按类型分三级选，选完才出导出按钮
@@ -5506,8 +5514,24 @@ function apiStopQuotaCountdown(){
         apiQuotaTimer=null;
     }
 }
+// 翻译已显示的曲库内容，不重新请求列表、刷新投稿表单或重启计时器。
+function refreshLibraryLabels(){
+    renderApiStatusLabel(apiMode);
+    apiRenderQuotaCountdown();
+    apiRefreshSortDir();
+    if(apiSourceLabel)updatePlaylistSource(apiSourceLabel);
+    if(lastLatestSongs&&!lastLatestSongs.length)renderLatestSongs(lastLatestSongs);
+    const modal=document.getElementById('playlistModal');
+    if(modal&&!modal.classList.contains('hidden')){
+        const data=apiPageCache[apiPageCacheKey(apiCurPage,apiPageSize,apiQuery)];
+        if(data)apiPaintPage(apiCurPage,data);
+    }
+}
 function apiRenderStatus(online){
     apiUpdateUploadBox();
+    renderApiStatusLabel(online);
+}
+function renderApiStatusLabel(online){
     const el=document.getElementById('apiStatus');
     if(!el)return;
     if(online){
