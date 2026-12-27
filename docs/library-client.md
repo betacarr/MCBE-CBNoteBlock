@@ -9,7 +9,7 @@
 | 位置 | 职责 |
 | --- | --- |
 | [src/library-client.js](../src/library-client.js) 中的 `CBNoteLibrary` | 配置、传输、取消、超时、协议校验、曲目映射、分页缓存、预检和投稿。无 DOM、Toast、语言及指令生成依赖 |
-| [dev.html](../dev.html) 中的 `initApiPanel`、`apiRenderPage`、`apiPaintPage` | 注入可用的 sessionStorage，读取页面条件，协调请求，更新原版页面、翻译错误 |
+| [dev.html](../dev.html) 中的 `initApiPanel`、`apiRenderPage`、`apiPaintPage`、`apiRefreshPageLabels` | 注入可用的 sessionStorage，读取页面条件，协调请求，更新原版页面、翻译错误 |
 | `beginFileLoad`、`parseMusicBuffer`、`applyMusicFile` | 协调文件选择次序，复用原解析器与渲染入口。解析成功后才替换曲谱和文件身份 |
 | `apiOnFileLoaded`、`apiBuildCBNDBytes`、`apiUploadCurrentSong` | 监听导入成功、同步投稿表单、向核心取 CBND、显示重复或审核结果 |
 | [tools/inline-library.cjs](../tools/inline-library.cjs) | 把客户端和开发页主脚本一起压缩并写入 `index.html` 原有的脚本位置 |
@@ -63,12 +63,20 @@ search('#42').catch(console.error)
 
 所有 signal 和回调均可省略。`Song` 统一包含 `id, name, type, durationSec, instrumentGroups, tempo, supportsLoop, downloads, geo, sourceType, licenseType, source`。其中 `type` 固定为 `cbnd`。地址由客户端根据 ID 构造，页面无需拼接或反解下载 URL。
 
-### 错误、取消与缓存
+### 错误、取消与过期结果
 
 - 捕获 `LibraryError` 后按 `kind` 处理。`http` 为 HTTP 非成功，`api` 为 JSON 声明失败，`invalid` 为无法解析或结构不符，`validation` 为本地输入校验，`network` 为传输失败，`timeout` 为超时，`cancelled` 为取消或过期。可选的 `status, code, serverMessage, detail, cause` 保留诊断信息。订阅方按错误类型和协议码选择文案，取消不弹错误。
-- 一个客户端内相同 URL 和校验头的并发 GET 共用传输。各调用方可单独取消，最后一个订阅者退出时中止请求。无 AbortController 时仍限制等待时间，`createLatest()` 会丢弃旧操作的结果。每个独立视图使用单独的 latest，关闭视图时调用 `latest.cancel()`。渲染最终结果应放在 `await latest.run(...)` 完成之后。
-- 列表键包含服务地址、路径、查询、页码、大小、排序字段和方向。最多保留 30 页内存数据。可用时另存至多 60 个带 ETag 的已验证响应，键为 `cbnd_api_pages_v2:<baseUrl>`。旧版两个 v1 缓存不参与读取。禁用存储或写满时仍可使用内存。
-- 命中后先调用 `onCached`，再校验。内存页有指纹时追加 `sha256`，其他情况使用同一 URL 的 ETag。两种 URL 不混用校验头。`unchanged` 或 304 复用数据，缺正文时最多无条件重取一次。网络错误或超时可返回同键的 `stale:true`。HTTP 或协议错误向调用方报告，页面保留上次有效列表。下载、配额、公告、预检和投稿结果不持久化。
+- 同一客户端中，URL 和校验头都相同的并发 GET 共用一次传输。订阅者独立取消，最后一个订阅者离开时立即移除这次传输并中止请求。关闭后立即重开可以重新请求。超时覆盖正文读取，取消不会触发离线回退。
+- 每个视图持有自己的 `createLatest()`。在新输入开始防抖、关闭弹窗或卸载时调用 `latest.cancel()`。在 `await latest.run(...)` 成功后提交最终结果，忽略 `cancelled`。没有 AbortController 时仍有超时与视图层的过期结果保护。
+- 同一实例或同一脚本中共用同一个 storage 对象的实例，会按发起顺序跟踪在途分页。较新的有效结果确认同页或改变页数时，冲突的迟到请求按 `cancelled` 处理。正常并行读取不同页不会互相取消。不同 API 地址和查询条件独立。
+
+### 分页快照与重新验证
+
+1. 列表与搜索以服务地址、路径、关键词、页码、大小、排序字段和方向分键。内存最多 30 页，注入可用的 `sessionStorage` 后另存最多 60 页，键为 `cbnd_api_pages_v2:<baseUrl>`。沿用 `[普通路径, {body, etag}]` 的数组，兼容旧的有效 v2 记录，`etag` 允许为空或缺省。v1 的两个独立缓存不参与读取。下载、公告、配额、预检和投稿结果不持久化。
+2. 一次 `page()` 如命中，会同步调用一次 `onCached`，随后进行网络校验。内存页有指纹时追加 `sha256`，不发普通 URL 的校验头。仅从会话恢复时先请求普通 URL，只在快照有该 URL 自己的 ETag 时发送 `If-None-Match`。具体报文见[分页校验边界](library-api.md#当前客户端的分页校验边界)。
+3. 协议校验成功后保存最新正文，包括没有 ETag 的完整页。指纹请求返回新版时替换快照并清掉旧的普通 URL 校验器，舍弃指纹 URL 的 ETag。304 或 `unchanged:true` 复用原对象，缺快照时无条件重取一次。重复的相同正文和校验器、共享 GET、未修改响应及离线回退都不会重复写入。
+4. 网络中断或超时且命中时返回同页数据和 `stale:true`，无快照时抛出对应错误。HTTP、业务或协议错误直接上报，保留最近有效页。恢复后再次调用 `page()` 重新验证，正常结果不带 stale。存储受限或写满时退回内存，损坏的记录跳过。会话结束或存储被清理后不能保证离线回显。
+5. 服务端明确给出总页数时，同一查询、分页大小和排序下超出新范围的页同时从内存和会话中淘汰。缺省页数时沿用页面显示的默认值，不据此清理其他页。迟到的越界页不会再次写入。UI 收到存在有效末页的越界空响应时再请求末页。
 
 ### 投稿示例
 
@@ -92,12 +100,15 @@ async function simulateDuplicate(bytes) {
 
 `CBNoteLibrary.validateRights(fields, rules)` 也可用于表单即时校验。客户端为一次提交固定字节副本，限制 512 KiB。同一实例不并行投稿。明确的重复结果、重复错误码和取消均阻止 POST。沿用上游策略，摘要或预检服务不可用时仍可能提交一次，服务端必须检查文件、查重和执行配额。POST 不自动重试，超时后服务端可能已经收件。
 
+页面在等待规则前先取当前文件标识、表单原值和 `apiBuildCBNDBytes()` 的结果。预检与 POST 之间通过 `onUploading` 再核对文件，换曲后停止旧提交。POST 已发出时无法保证服务端撤销，页面忽略换曲前的旧回执。同一文件成功后仅当名称、来源类型、许可和来源文本都未改变时才清理许可与来源，避免覆盖新草稿。
+
 ## 与本地计算及 Studio UI 对接
 
 1. 本地 `handleFile` 不调用在线客户端。选择本地文件、在线曲目或分享链接时创建新的加载标识。下载或解析失败不会提前停止当前试听、替换分享 ID、清空文件框或写入分享参数。成功时 `applyMusicFile` 发出 `cbnote:file-loaded`，事件的 `detail` 是 `{origin, name, id}`。来源为 `local` 或 `online`，本地 id 为空字符串。投稿区只监听成功事件，换曲后重置来源、许可、名称和旧的投稿结果。
 2. 保留 `apiBuildCBNDBytes()` 的同步无参入口和 Uint8Array 返回值。基岩版读取 `lastChainCmds`，Java 版调用 `generateChainCmdsForPlatform('bedrock')`。速度由 `previewTimePerTick` 换算，循环来自 `currentLoop`。给 `exportToCBND(cmds, tempo, currentLoop)` 的指令逐项浅拷贝，以隔离基线编码器对 key 的写入。该适配器没有修改核心编码器或普通下载路径。将来核心分支提供只读编码入口时只需调整此处。
 3. Studio 可以直接复用 `createClient`、`createLatest` 和 `validateRights`。每个视图保存自己的查询快照与可取消操作，列表组件只接收数据和事件。文件导入由宿主负责，解析通过后再发布成功通知。分享 ID、参数回填、自动试听、公告 HTML 展示及错误翻译属于界面层。投稿时传入编码结果，客户端无需读取当前平台和编辑状态。
-4. 如果合入其他页面改动，以合并后的开发脚本为准重新生成发布页脚本。原版页面与 Studio 可分别使用自己的展示层，无需引入新后端。对同一份压缩的 `index.html` 应先核对 HTML、CSS 和主脚本的版本，避免手工拼接压缩变量名。
+4. 分别保存已展示页的参数和输入框中的草稿。语言切换只翻译现有卡片、页码说明、空状态和排序文案，保留跳页输入、查询原文、选区和在途请求。翻页、搜索和排序提交后再同步页码，校验期间新编辑的跳页值继续保留。重开弹窗时，只有查询、排序和每页大小仍匹配才沿用已展示的页码，否则从第 1 页开始。
+5. 如果合入其他页面改动，以合并后的开发脚本为准重新生成发布页脚本。原版页面与 Studio 可分别使用自己的展示层，无需引入新后端。对同一份压缩的 `index.html` 应先核对 HTML、CSS 和主脚本的版本，避免手工拼接压缩变量名。
 
 ## 构建和验证
 
@@ -118,7 +129,7 @@ node --test tests/library-client.test.cjs tests/library-browser.test.cjs
 
 编辑客户端或开发页主脚本后运行 `node tools/inline-library.cjs`，然后重跑上述检查。脚本只更新原有 `index.html` 末尾的内联脚本，保留上游已压缩的页面结构、样式、元数据和署名。若同时修改 HTML 或 CSS，需另行同步相应的发布页内容。
 
-[单元测试](../tests/library-client.test.cjs) 通过注入 fetch 覆盖路径、字段、并发、取消、响应体超时、离线缓存、错误和投稿。[浏览器测试](../tests/library-browser.test.cjs) 通过离线上下文拦截全部 HTTP(S)，模拟服务响应、延迟和故障。仅在工作区临时目录复制发布页和保存下载，完成后清理。可用环境变量 `CHROME_CHANNEL` 选择其他已安装的 Chromium 通道。
+[单元测试](../tests/library-client.test.cjs) 通过注入 fetch 覆盖路径、字段、并发、取消、响应体超时、离线缓存、错误和投稿。[浏览器测试](../tests/library-browser.test.cjs) 通过离线上下文拦截全部 HTTP(S)，模拟服务响应、延迟和故障。两份页面都验证指纹更新后刷新文件的离线回显、恢复验证、切换语言时的输入与焦点、关闭重开、投稿草稿和换曲保护。仅在工作区临时目录复制发布页和保存下载，完成后清理。可用环境变量 `CHROME_CHANNEL` 选择其他已安装的 Chromium 通道。
 
 本次验证中 Chrome 159 通过全部页面测试。另行用无头 Edge 159 验证时，独立客户端可运行，整页在初始化 Canvas 时超时。上游基线和仅调用 `setTransform()` 的空白 Canvas 也能复现。此结果只描述本机测试环境，尚不能确认 Edge 整页兼容性。
 
