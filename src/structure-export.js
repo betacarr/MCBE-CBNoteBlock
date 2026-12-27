@@ -907,6 +907,8 @@ const RS_INS_BLOCKS=[
     {java:'minecraft:hay_block',    be:'minecraft:hay_block'},
     {java:'minecraft:glowstone',    be:'minecraft:glowstone'}
 ];
+// NBS 的 att 指向附着面。Java 的 facing 从附着方块朝外，方向相反。
+const JAVA_TORCH_FACING={north:'south',south:'north',east:'west',west:'east'};
 const RS_FD_NUM={north:2,south:3,west:4,east:5};
 // V.3 逻辑方块 -> Java 方块状态
 function rsJavaBlock(b){
@@ -924,7 +926,7 @@ function rsJavaBlock(b){
         case 'torch':    return (b.att==='top'||!b.att)
                             ?{name:'minecraft:redstone_torch',props:{lit:String(b.lit!==false)}}
                             :{name:'minecraft:redstone_wall_torch',
-                              props:{facing:b.att,lit:String(b.lit!==false)}};
+                              props:{facing:JAVA_TORCH_FACING[b.att],lit:String(b.lit!==false)}};
         case 'ladder':   return{name:'minecraft:ladder',props:{facing:b.facing||'west',waterlogged:'false'}};
         case 'button':   return{name:'minecraft:stone_button',props:{
                             face:b.face||'floor',facing:b.facing||'north',powered:'false'}};

@@ -132,6 +132,40 @@ async function collect(session,file) {
     }
 }
 
+// Apply the exact, intentional deltas to the historical oracle, never to the
+// product under test. A missing legacy value or a different byte elsewhere fails.
+function reviseLegacyExport(key,bytes) {
+    const from='【Mode: Instrument mapping】',to='【Mode: Default mapping】';
+    const name=key.startsWith('long/')?'abcdefghijklmno':'pulse.x';
+    const oldReset='scoreboard players set @a '+name+' 0';
+    const reset='scoreboard players set @a '+name+' -1';
+    const oldJump='scoreboard players set @a[scores={pulse.x=22..}] pulse.x 7';
+    const jump='scoreboard players set @a[scores={pulse.x=20..}] pulse.x 6';
+    function replace(text,old,value,count=1) {
+        assert.equal(text.split(old).length,count+1,key+' missing expected occurrence of '+old);
+        return text.replaceAll(old,value);
+    }
+    if(key.endsWith('/text')){
+        let text=replace(bytes.toString(),from,to);
+        if(key!=='bedrock/text')text=replace(text,oldReset,reset,2);
+        if(key==='java/text')text=replace(text,oldJump,jump);
+        return Buffer.from(text);
+    }
+    // In this fixture the affected NBT strings are short ASCII values. Retain
+    // the tag names and both length bytes in the comparison.
+    const string=value=>String.fromCharCode(0,value.length)+value;
+    let data=gunzipSync(bytes).toString('latin1');
+    if(key==='nbs/rs_structure_java'){
+        const facing=string('minecraft:redstone_wall_torch')+'\x0a'+string('Properties')+'\x08'+string('facing');
+        data=replace(data,facing+string('south'),facing+string('north'));
+        data=replace(data,facing+string('west'),facing+string('east'));
+    }else{
+        data=replace(data,string(oldReset),string(reset));
+        if(!key.startsWith('grid-')&&!key.startsWith('long/'))data=replace(data,string(oldJump),string(jump));
+    }
+    return Buffer.from(data,'latin1');
+}
+
 test('离线双页导出文件内容与跨平台指令', async t => {
     const session = await startBrowser();
     const isolated = mkdtempSync(resolve('.test-output','single-file-'));
@@ -155,23 +189,23 @@ test('离线双页导出文件内容与跨平台指令', async t => {
         const dev=await collect(session,'dev.html');
         const compare = (actual,source) => {
             assert.equal(actual.size,dev.size);
-            const relabeled=[];
+            const changed=[];
             for (const [key,bytes] of dev) {
-                let expected=actual.get(key);
-                if(source==='cdf6e77'&&['bedrock/text','java/text','long/text'].includes(key)){
-                    // f28fa5e adds a second instrument mapping. Only this exact English
-                    // header is expected to change. The remaining bytes must still match.
-                    const from='【Mode: Instrument mapping】',to='【Mode: Default mapping】';
-                    const text=expected.toString();
-                    assert.equal(text.split(from).length,2,key);
-                    expected=Buffer.from(text.replace(from,to));
-                    relabeled.push(key);
-                }
-                assert.ok(bytes.equals(expected),source+' 字节不同 '+key);
+                const expected=actual.get(key);
+                if(source==='cdf6e77'&&(key.endsWith('/text')||key.split('/')[1]==='structure_java'||key==='nbs/rs_structure_java')){
+                    assert.ok(!bytes.equals(expected),key+' should differ from cdf6e77');
+                    const raw=key.endsWith('/text')?bytes:gunzipSync(bytes);
+                    assert.ok(raw.equals(reviseLegacyExport(key,expected)),source+' unexpected byte difference '+key);
+                    changed.push(key);
+                }else assert.ok(bytes.equals(expected),source+' 字节不同 '+key);
             }
-            if(source==='cdf6e77')assert.deepEqual(relabeled,['bedrock/text','java/text','long/text']);
-            t.diagnostic(source+' 与开发页逐字节相同 '+(dev.size-relabeled.length)+' 份'+
-                (relabeled.length?'，另有 3 份文本仅映射名称按 f28fa5e 更新，其他字节一致':''));
+            if(source==='cdf6e77')assert.deepEqual(changed,[
+                'bedrock/text','bedrock/structure_java','java/text','java/structure_java',
+                'cmd/structure_java/vertical','cmd/structure_java/horizontal','nbs/rs_structure_java',
+                'grid-62/structure_java','grid-63/structure_java','long/text','long/structure_java'
+            ]);
+            t.diagnostic(source+' 与开发页逐字节相同 '+(dev.size-changed.length)+' 份'+
+                (changed.length?'，另有 '+changed.length+' 份仅含已断言的映射标题、Java 计分或火把朝向差异':''));
         };
         compare(await collect(session,resolve(isolated,'index.html')),'独立 index.html');
         if (process.argv.includes('--compare')) {

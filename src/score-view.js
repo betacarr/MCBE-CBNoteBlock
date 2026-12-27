@@ -48,11 +48,14 @@ function matchesCompilation(snapshot,notes,options){
 function generateChainCmdsForPlatform(targetPlatform,options=readCommandOptions(targetPlatform)){
     return scores.commandsFor(targetPlatform,options);
 }
+function getScoreboardCommands(){
+    return scoreboardCommands(getScoreboardName(),currentCommandPlatform());
+}
 function getExportData(targetPlatform){
     const options=readCommandOptions(targetPlatform);
     const chainCmds=matchesCompilation(visibleCompilation(),currentNotes,options)
         ?lastChainCmds:generateChainCmdsForPlatform(targetPlatform,options);
-    return {...scoreboardCommands(options.scoreboardName),chainCmds};
+    return {...scoreboardCommands(options.scoreboardName,options.platform),chainCmds};
 }
 function scoreCBND(){
     if(!scores.current)throw new Error(t("915d"));

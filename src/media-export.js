@@ -56,14 +56,14 @@ function downloadBlobBytes(bytes,filename,mime){
 function doExportText(){
     const platform=currentCommandPlatform();
     const exportModeLabel=soundModeLabel(document.querySelector('input[name="soundMode"]:checked').value);
-    const {name:sbName,chainCmds}=getExportData(platform);
+    const {name:sbName,resetCmd,cycleCmd,chainCmds}=getExportData(platform);
     if(!chainCmds.length){showToast(t("f295"),'warn');return;}
-    let content;
-    if(platform==='java'){
-        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
-    }else{
-        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
-    }
+    // 旧语言包把指令写死在多行标题内。保留各语言的说明和聊天栏斜杠，
+    // 从编译结果取两处重置命令及计时命令，与复制内容和结构文件保持一致。
+    let content=t(platform==='java'?'de4b':'57ce',{
+        time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName
+    }).replace(/^([/]?)scoreboard players set @a .*$/gm,'$1'+resetCmd)
+      .replace(/^scoreboard players add @a .*$/gm,cycleCmd);
     for(let i=0;i<chainCmds.length;i++){
         const c=chainCmds[i];
         if(c.isLoop)content+=t("cae2",{start:c.loopStart,end:c.loopEnd});

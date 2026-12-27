@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
-import {midi,pulses,cbnd} from './fixtures.mjs';
+import {midi,pulses,cbnd,nbs} from './fixtures.mjs';
 
 let browser;
 before(async()=>{browser=await chromium.launch(process.env.CHROME_PATH?
@@ -68,6 +68,66 @@ async function download(page,studio){
 }
 for(const studio of [true,false])for(const leaf of ['dev.html','index.html']){
     const file=(studio?'':'classic/')+leaf;
+    test(file+' Java 计分板初值、循环回跳和双平台导出来自同一份编译结果',async t=>{
+        const {page}=await start(t,file);
+        await input(page,nbs,'Clock.nbs');
+        await page.waitForFunction(()=>currentFile?.name==='Clock');
+        if(studio){
+            await page.click('#goalCmd');
+            await page.selectOption('#structureFormat','text');
+        }else await page.click('#wizL1 [data-wiz="text"]');
+        const name='qa.pulse-01';
+        await page.fill('#scoreboardName',name);
+        await page.locator('#scoreboardName').blur();
+        const body=async platform=>{
+            if(studio)await page.selectOption('#targetPlatform',platform);
+            else await page.check('[name=targetPlatform][value='+platform+']');
+            const reset='scoreboard players set @a '+name+(platform==='java'?' -1':' 0');
+            const cycle='scoreboard players add @a '+name+' 1';
+            const jump=platform==='java'?'scoreboard players set @a[scores={qa.pulse-01=20..}] qa.pulse-01 6':
+                'scoreboard players set @a[scores={qa.pulse-01=22..}] qa.pulse-01 7';
+            const setup=await page.evaluate(()=>['#chatSetZero','#pulseReset','#cycleCmd pre'].map(selector=>
+                document.querySelector(selector).textContent.trim()));
+            assert.deepEqual(setup,['/'+reset,reset,cycle]);
+            const commands=await page.locator('#chainList pre').allTextContents();
+            assert.equal(commands.at(-1),jump);
+            const [saved]=await Promise.all([page.waitForEvent('download'),page.click('#exportBtn')]);
+            assert.equal(saved.suggestedFilename(),'Clock.txt');
+            const lines=readFileSync(await saved.path(),'utf8').split(/\r?\n/).filter(line=>/^\/?(?:execute |scoreboard )/.test(line));
+            // Only the Java text template has a separate impulse-block section.
+            const impulse=platform==='java'?[reset]:[];
+            assert.deepEqual(lines,['/scoreboard objectives add '+name+' dummy','/'+reset,...impulse,cycle,...commands]);
+            const [je,be]=await page.evaluate(()=>['java','bedrock'].map(platform=>getExportData(platform).resetCmd));
+            assert.deepEqual([je,be],['scoreboard players set @a '+name+' -1','scoreboard players set @a '+name+' 0']);
+        };
+        for(const lang of ['zh-CN','zh-TW','ja','en']){
+            await page.evaluate(l=>setLanguage(l),lang);
+            await body('java');
+            await body('bedrock');
+        }
+    });
+    test(file+' NBS 经典墙上火把朝外且有附着方块，单层与多层均保持信号通路',async t=>{
+        const {page}=await start(t,file);
+        for(const count of [1,5,9]){
+            const check=await page.evaluate(n=>{
+                const notes=Array.from({length:n},()=>({instrument:0,tick:0,key:54,velocity:100}));
+                const layout=buildRedstoneLayout(notes,{style:'nbs',msPerTick:50,notesPerRow:8});
+                const blocks=new Map(layout.blocks.map(b=>[[b.x,b.y,b.z].join(','),b]));
+                const normals={north:[0,-1],south:[0,1],east:[1,0],west:[-1,0]};
+                return layout.blocks.filter(b=>b.t==='torch').map(b=>{
+                    const block=rsJavaBlock(b),face=block.props.facing;
+                    const [dx,dz]=normals[face];
+                    const support=blocks.get([b.x-dx,b.y,b.z-dz].join(','));
+                    return [block.name,face,support?.t];
+                });
+            },count);
+            assert.equal(check.length,2*Math.ceil(count/4));
+            for(const [id,face,support] of check){
+                assert.equal(id,'minecraft:redstone_wall_torch');
+                assert.equal(support,'solid','missing support behind '+face+' for '+count+' notes');
+            }
+        }
+    });
     for(const initial of ['similar','multi']){
         test(file+' INT-01 首次 '+initial+'，切换、回退、下载和模拟投稿',async t=>{
             const {page,posts,checks}=await start(t,file);

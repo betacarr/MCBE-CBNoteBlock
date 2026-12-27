@@ -10,7 +10,7 @@ const owners = {
     'core.js':['CBNoteCore','midiParser','parseScore','validateScore','parseMIDI','parseNBS','parseCBND',
         'exportToCBND','compileScore','generateCommands','generateJavaCommands','buildCommandLayout',
         'buildRedstoneLayout','buildNBSFile','buildWAVFile','createScoreSession'],
-    'src/score-view.js':['scores','getExportData','apiBuildCBNDBytes','updateScoreOptions'],
+    'src/score-view.js':['scores','getScoreboardCommands','getExportData','apiBuildCBNDBytes','updateScoreOptions'],
     'src/assets.js':['I18N_LZ91','SAMPLE_LZ91'],
     'src/playback.js':['decodeSamples'],
     'src/structure-export.js':['exportMcWorld','doExportRedstone'],

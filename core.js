@@ -521,19 +521,25 @@ function validateCustomSound(value){
     }
     throw new ScoreError('INVALID_SOUND_ID','Invalid custom sound ID');
 }
-function scoreboardCommands(value){
+// 循环方块先加一，连锁方块随后匹配。Java 的命令选择器保留零基 tick，
+// 因此首次供电前要停在 -1。基岩版选择器本身已加一，仍从 0 起步。
+function scoreboardCommands(value,platform='bedrock'){
     const name=sanitizeScoreboardName(value);
     return {
         name,
-        resetCmd:'scoreboard players set @a '+name+' 0',
+        resetCmd:'scoreboard players set @a '+name+' '+(platform==='java'?-1:0),
         cycleCmd:'scoreboard players add @a '+name+' 1'
     };
 }
-function buildLoopEntry(name,loop){
+function buildLoopEntry(name,loop,platform){
     if(!loop||!loop.enabled)return null;
     const songLength=loop.songLength|0,start=loop.startTick|0;
     if(!(songLength>0)||start<0||start>=songLength)return null;
-    const threshold=songLength+1;
+    // 回跳位于所有发声命令之后。Java 在末音所在刻回到循环起点的前一刻，
+    // 下一次累加恰好命中起点，同刻和弦与末音都只执行一次。
+    const java=platform==='java';
+    const threshold=java?songLength-1:songLength+1;
+    const resetTo=java?start-1:start;
     return{
         seq:0,
         noteName:'Loop',
@@ -545,7 +551,7 @@ function buildLoopEntry(name,loop){
         sound:'',
         ticks:[],
         tickCount:0,
-        cmd:'scoreboard players set @a[scores={'+name+'='+threshold+'..}] '+name+' '+start,
+        cmd:'scoreboard players set @a[scores={'+name+'='+threshold+'..}] '+name+' '+resetTo,
         isLoop:true,
         loopStart:start,
         loopEnd:songLength-1,
@@ -574,7 +580,7 @@ function commandGroups(groups,harpOnly,enableVelocity,javaShift=null){
     return Array.from(merged.values(),g=>({...g,ticks:[...g.ticks].sort((a,b)=>a-b)}));
 }
 
-function finishCommands(chainCmds,scoreboard,loop){
+function finishCommands(chainCmds,scoreboard,loop,platform='bedrock'){
     chainCmds.sort((a,b)=>{
         if(a.instrument===b.instrument)return a.key-b.key;
         const aP=PERCUSSION_INSTRUMENTS.includes(a.instrument),bP=PERCUSSION_INSTRUMENTS.includes(b.instrument);
@@ -583,7 +589,7 @@ function finishCommands(chainCmds,scoreboard,loop){
         return a.instrument-b.instrument;
     });
     chainCmds.forEach((cmd,i)=>cmd.seq=i+1);
-    const loopEntry=buildLoopEntry(scoreboard.name,loop);
+    const loopEntry=buildLoopEntry(scoreboard.name,loop,platform);
     if(loopEntry){loopEntry.seq=chainCmds.length+1;chainCmds.push(loopEntry);}
     return{...scoreboard,chainCmds};
 }
@@ -641,7 +647,7 @@ function buildJavaCommand(ticks,sound,pitch,volume,sbName){
     return parts.join('');
 }
 function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,options={}){
-    const scoreboard=scoreboardCommands(options.scoreboardName);
+    const scoreboard=scoreboardCommands(options.scoreboardName,'java');
     const sbName=scoreboard.name;
     const chainCmds=[];
     for(const data of commandGroups(groups,harpOnly,enableVelocity,octaveShift)){
@@ -667,7 +673,7 @@ function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,options
             i=end;
         }
     }
-    return finishCommands(chainCmds,scoreboard,options.loop);
+    return finishCommands(chainCmds,scoreboard,options.loop,'java');
 }
 
 // 同一份预处理结果可以直接用于试听、瀑布图和多次指令生成。

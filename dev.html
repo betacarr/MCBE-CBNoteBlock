@@ -2281,7 +2281,6 @@ function fallbackCopy(text){
     finally{ta.remove();previous?.focus({preventScroll:true});}
 }
 // H 指令生成与渲染
-function getScoreboardCommands(){return scoreboardCommands(getScoreboardName());}
 let appliedScoreboardName;
 function refreshScoreboardExamples(){
     const {name,resetCmd,cycleCmd}=getScoreboardCommands();
@@ -2522,6 +2521,7 @@ document.getElementById('customSoundInput').addEventListener('blur',function(){
 });
 document.getElementById('targetPlatform').addEventListener('change',function(){
     syncCustomSound();
+    refreshScoreboardExamples();
     if(currentNotes.length)updateRenderAndRestoreState();
     else studio?.refresh();
 });

@@ -6,7 +6,7 @@
     "test:baseline": "node tests/browser.test.mjs --baseline",
     "build": "node scripts/build.mjs",
     "build:check": "node scripts/build.mjs --check",
-    "test:core": "node --test tests/core.test.mjs tests/session.test.mjs",
+    "test:core": "node --test tests/core.test.mjs tests/session.test.mjs tests/java-clock.test.mjs",
     "test:compare": "node tests/compare.mjs && node tests/exports.test.mjs --compare",
     "bench": "node tests/bench.mjs",
     "test:classic": "node --test tests/*.test.mjs",

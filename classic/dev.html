@@ -1305,9 +1305,6 @@ function fallbackCopy(text){
 }
 // H 指令生成与渲染
 // H.0 计分板设置（只影响生成的指令；.cbnd 只存音符，所以导出 cbnd 不受影响）
-function getScoreboardCommands(){
-    return scoreboardCommands(getScoreboardName());
-}
 function refreshScoreboardExamples({name,resetCmd,cycleCmd}=getScoreboardCommands()){
     document.getElementById('chatAddObj').textContent='/scoreboard objectives add '+name+' dummy';
     document.getElementById('chatSetZero').textContent='/'+resetCmd;
@@ -1661,6 +1658,7 @@ document.getElementById('customSoundInput').addEventListener('blur',function(){
 document.querySelectorAll('input[name="targetPlatform"]').forEach(radio=>{
     radio.addEventListener('change',function(){
         const platform=this.value;
+        if(!currentNotes.length)refreshScoreboardExamples();
         if(platform==='java'){
             const customRadio=document.querySelector('input[name="soundMode"][value="custom"]');
             customRadio.disabled=true;
