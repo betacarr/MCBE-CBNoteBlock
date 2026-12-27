@@ -208,7 +208,13 @@ for(const studio of [true,false])for(const leaf of ['dev.html','index.html']){
         await input(page,pulses(9));
         await page.waitForFunction(()=>window.injected);
         assert.equal(await page.locator('#cmd-block-0.copied .copy-btn.copied').count(),1);
-        assert.equal(await page.evaluate(()=>window.copied),await page.innerText('#cmd-block-0 pre'));
+        // content-visibility:auto 会推迟还原行的布局。先验内容，再确认绘制后的可见文本。
+        const copied=await page.evaluate(()=>window.copied);
+        assert.ok(copied.length>0);
+        assert.equal(await page.textContent('#cmd-block-0 pre'),copied);
+        await page.locator('#cmd-block-0').scrollIntoViewIfNeeded();
+        await page.waitForFunction(()=>document.querySelector('#cmd-block-0 pre')?.innerText===window.copied);
+        assert.equal(await page.innerText('#cmd-block-0 pre'),copied);
         await input(page,pulses(9));
         await page.waitForFunction(()=>currentNotes.length===9);
         assert.equal(await page.locator('#cmd-block-0.copied').count(),0);
