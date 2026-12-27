@@ -112,3 +112,11 @@ function scoreErrorText(error){
         default:return message;
     }
 }
+
+function escapeHtml(str){return String(str).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+function getScoreboardName(){
+    const el=document.getElementById('scoreboardName');
+    return sanitizeScoreboardName(el?el.value:'t');
+}
+let previewNotesByTick=new Map();
+let chainCmdByTick=new Map();

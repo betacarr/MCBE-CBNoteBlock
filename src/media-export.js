@@ -30,3 +30,76 @@ async function renderWAVBytes(){
     }
     return buildWAVFile(notes,samples,options);
 }
+
+function downloadBinary(binaryData,filename,mime){
+    const blob=new Blob([binaryData],{type:mime||'application/octet-stream'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;
+    a.download=filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+}
+function downloadCBND(binaryData,filename='song.cbnd'){
+    downloadBinary(binaryData,filename,'application/octet-stream');
+}
+function downloadBlobBytes(bytes,filename,mime){
+    var blob=new Blob([bytes],{type:mime||'application/octet-stream'});
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement('a');
+    a.href=url;a.download=filename;
+    document.body.appendChild(a);a.click();document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+}
+function doExportText(){
+    const platform=currentCommandPlatform();
+    const exportModeLabel=soundModeLabel(document.querySelector('input[name="soundMode"]:checked').value);
+    const {name:sbName,chainCmds}=getExportData(platform);
+    if(!chainCmds.length){showToast(t("f295"),'warn');return;}
+    let content;
+    if(platform==='java'){
+        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
+    }else{
+        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
+    }
+    for(let i=0;i<chainCmds.length;i++){
+        const c=chainCmds[i];
+        if(c.isLoop)content+=t("cae2",{start:c.loopStart,end:c.loopEnd});
+        content+=`${c.cmd}\n\n`;
+    }
+    const blob=new Blob([content],{type:'text/plain'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download=`${originalFileName||'commandblock_export'}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+function wavProgressReset(){
+    const f=document.getElementById('wavProgressFill'),txt=document.getElementById('wavProgressText');
+    if(f)f.style.width='0%';
+    if(txt)txt.textContent='0%';
+}
+function wavProgress(p){
+    const f=document.getElementById('wavProgressFill'),txt=document.getElementById('wavProgressText');
+    const pct=Math.max(0,Math.min(100,Math.round(p*100)));
+    if(f)f.style.width=pct+'%';
+    if(txt)txt.textContent=pct+'%';
+}
+function exportFileNameFor(type){
+    const raw=originalFileName||'';
+    switch(type){
+        case 'cbnd':return raw+'.cbnd';
+        case 'nbs':return raw+'.nbs';
+        case 'wav':return raw+'.wav';
+        case 'text':return (raw||'commandblock_export')+'.txt';
+        case 'structure_be':return (raw||'structure')+'.mcstructure';
+        case 'structure_java':return javaNbtFileName();
+        case 'mcworld':return ((raw||currentSongName||'CommandBlockMusic').trim()||'CommandBlockMusic')+'.mcworld';
+        case 'rs_structure_be':return ((raw||currentSongName||'redstone').trim()||'redstone')+'_redstone.mcstructure';
+        case 'rs_structure_java':return javaNbtFileName();
+        case 'rs_mcworld':return ((raw||currentSongName||'redstone').trim()||'redstone')+'_redstone.mcworld';
+    }
+    return '';
+}

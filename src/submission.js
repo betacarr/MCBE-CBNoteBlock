@@ -128,3 +128,33 @@ function apiUploadFailure(error,posted){
         document.getElementById('apiUploadStatus').scrollIntoView({block:'nearest'});
     }else uploadToast=showToast(shown,'error');
 }
+
+function apiQuotaResetMs(){
+    const now=new Date();
+    const next=new Date(now.getFullYear(),now.getMonth(),now.getDate(),now.getHours()+1,0,0,0);
+    return Math.max(0,next.getTime()-now.getTime());
+}
+function apiFormatCountdown(ms){
+    const total=Math.floor(ms/1000);
+    const mm=Math.floor(total/60);
+    const ss=total%60;
+    return (mm<10?'0':'')+mm+':'+(ss<10?'0':'')+ss;
+}
+function apiRenderQuotaCountdown(){
+    const el=document.getElementById('apiQuotaCountdown');
+    if(!el)return;
+    const left=apiQuotaResetMs();
+    el.textContent=apiFormatCountdown(left);
+    el.title=t("0cae",{t:apiFormatCountdown(left)});
+}
+function apiStartQuotaCountdown(){
+    apiRenderQuotaCountdown();
+    if(apiQuotaTimer!==null)return;
+    apiQuotaTimer=setInterval(apiRenderQuotaCountdown,1000);
+}
+function apiStopQuotaCountdown(){
+    if(apiQuotaTimer!==null){
+        clearInterval(apiQuotaTimer);
+        apiQuotaTimer=null;
+    }
+}

@@ -32,6 +32,8 @@ def offline_page(browser, filename, errors, api=None, **options):
                 '/app/core.js',
                 '/app/src/score-view.js',
                 '/app/src/assets.js',
+                '/app/src/playback.js',
+                '/app/src/structure-export.js',
                 '/app/src/media-export.js',
                 '/app/src/library-client.js',
                 '/app/src/submission.js',

@@ -3,33 +3,12 @@ import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { gunzipSync, inflateRawSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import core from '../core.js';
 import { startBrowser, upload, rename } from './browser.mjs';
 import { nbs, cbnd, loop, pulses } from './fixtures.mjs';
 
-// 只读测试文件中的未加密 ZIP 本地记录，不依赖系统解压程序。
-function worldFiles(bytes) {
-    const files = new Map();
-    let pos = 0;
-    while (bytes.readUInt32LE(pos) === 0x04034b50) {
-        const compression = bytes.readUInt16LE(pos+8);
-        const size = bytes.readUInt32LE(pos+18);
-        const length = bytes.readUInt16LE(pos+26);
-        const start = pos+30+length+bytes.readUInt16LE(pos+28);
-        const name = bytes.toString('utf8',pos+30,pos+30+length);
-        const entry = bytes.subarray(start,start+size);
-        const data = compression === 8 ? inflateRawSync(entry) : entry;
-        assert.equal(data.length,bytes.readUInt32LE(pos+22));
-        files.set(name,data);
-        pos = start+size;
-    }
-    assert.equal(bytes.readUInt32LE(pos),0x02014b50);
-    assert.equal(files.get('db/CURRENT').toString(),'MANIFEST-000004\n');
-    assert.ok(files.get('level.dat').includes('LevelName'));
-    assert.ok(files.get('world_icon.jpeg').length>100);
-    return files;
-}
+import {worldFiles} from './world-files.mjs';
 
 async function download(page,type,layout) {
     await page.evaluate(({type,layout}) => {

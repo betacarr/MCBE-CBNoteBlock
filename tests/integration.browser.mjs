@@ -1,3 +1,4 @@
+import {commandColumns} from './world-files.mjs';
 // 从磁盘独立打开两种 UI 的编辑页和单文件页，联网能力只由本地替身提供。
 import test,{before,after} from 'node:test';
 import assert from 'node:assert/strict';
@@ -149,5 +150,28 @@ for(const studio of [true,false])for(const leaf of ['dev.html','index.html']){
         await input(page,pulses(9));
         await page.waitForFunction(()=>currentNotes.length===9);
         assert.equal(await page.locator('#cmd-block-0.copied').count(),0);
+    });
+}
+
+for(const file of ['dev.html','index.html','classic/dev.html','classic/index.html']){
+    test(file+' 水平世界存档的 39 个方块在 Z 轴连续跨越 3 个区块',async t=>{
+        const {page}=await start(t,file);
+        const events=Array.from({length:37},(_,i)=>[0,144,44+i,90,0,128,44+i,0]).flat();
+        await input(page,midi(events,100));
+        await page.waitForFunction(()=>currentNotes.length===37);
+        if(file.startsWith('classic/')){
+            await page.selectOption('#exportTypeSelect','mcworld',{force:true});
+            await page.locator('#wizL4 [data-wiz="horizontal"]').evaluate(el=>el.click());
+        }else{
+            await page.click('#goalCmd');
+            await page.selectOption('#targetPlatform','bedrock');
+            await page.selectOption('#structureFormat','world');
+            await page.selectOption('#cmdLayout','horizontal');
+        }
+        const [download]=await Promise.all([page.waitForEvent('download'),page.click('#exportBtn')]);
+        assert.equal(download.suggestedFilename(),'Impulse.mcworld');
+        const columns=commandColumns(readFileSync(await download.path()));
+        assert.deepEqual(columns.map(c=>c.length),[16,16,7]);
+        assert.deepEqual(columns.flat(),Array.from({length:39},(_,i)=>i));
     });
 }
