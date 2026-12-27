@@ -1,0 +1,443 @@
+// 曲库协议与请求生命周期。开发页用普通 script 加载，发布页直接内联。
+const CBNoteLibrary = (() => {
+    'use strict';
+
+    const DEFAULT_BASE = 'https://api.c.zero0.asia';
+    const TIMEOUTS = { health: 2500, request: 8000, download: 32000, quota: 16000, upload: 30000 };
+    const SORT_FIELDS = Object.freeze(['id', 'time', 'name', 'duration', 'group', 'downloads']);
+    const DEFAULT_RIGHTS = Object.freeze({ sourceMaxLen: 200, sourceRequiredFor: Object.freeze([2, 4]) });
+    const MAX_BYTES = 512 * 1024;
+
+    class LibraryError extends Error {
+        constructor(kind, { status, code, message, detail, cause } = {}) {
+            super(message || code || kind);
+            this.name = 'LibraryError';
+            this.kind = kind;
+            this.status = status;
+            this.code = code;
+            this.detail = detail;
+            this.serverMessage = message;
+            this.cause = cause;
+        }
+    }
+
+    function check(condition, code) {
+        if (!condition) throw new LibraryError('validation', { code });
+    }
+    function expect(condition) {
+        if (!condition) throw new LibraryError('invalid');
+    }
+    function isRecord(value) {
+        return !!value && typeof value === 'object' && !Array.isArray(value);
+    }
+    function cancelled(signal) {
+        if (signal && signal.aborted) throw new LibraryError('cancelled');
+    }
+    function isCount(value) {
+        return Number.isSafeInteger(value) && value >= 0;
+    }
+
+    // 一个视图一个实例。即便底层没有 AbortController 或忽略中止，也不提交过期结果。
+    function createLatest() {
+        let active;
+        function cancel() {
+            const old = active;
+            active = null;
+            if (old && old.controller) old.controller.abort();
+        }
+        async function run(task) {
+            const old = active;
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const current = active = { controller };
+            try {
+                // 先订阅再取消，连续请求相同的 GET 时可以共用传输。
+                const work = task(controller ? controller.signal : undefined);
+                if (old && old.controller) old.controller.abort();
+                return await work;
+            } finally {
+                if (active !== current) throw new LibraryError('cancelled');
+                active = null;
+            }
+        }
+        return { run, cancel };
+    }
+
+    async function readResponse(response, binary) {
+        const status = response.status;
+        if (status === 304) return { status };
+        if (response.ok && binary) {
+            const buffer = await response.arrayBuffer();
+            expect(buffer instanceof ArrayBuffer && buffer.byteLength > 0);
+            return buffer;
+        }
+        let body;
+        try {
+            body = await response.json();
+        } catch (cause) {
+            if (response.ok) throw new LibraryError('invalid', { status, cause });
+        }
+        if (!response.ok || (body && body.ok === false)) {
+            const error = isRecord(body && body.error) ? body.error : {};
+            throw new LibraryError(response.ok ? 'api' : 'http', {
+                status, code: error.code, message: error.message, detail: error.detail
+            });
+        }
+        expect(isRecord(body) && body.ok === true);
+        return { status, body, etag: response.headers && response.headers.get('ETag') };
+    }
+
+    // 每次传输一个计时器，包含响应体读取。GET 的各订阅者可以独立离开。
+    function createTransport(baseUrl, send) {
+        const pending = new Map();
+
+        function start(path, init, timeout, binary, key) {
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            if (controller) init.signal = controller.signal;
+            let timer, abort;
+            const stop = new Promise((_, reject) => {
+                abort = kind => {
+                    reject(new LibraryError(kind));
+                    if (controller) controller.abort();
+                };
+                timer = setTimeout(() => abort('timeout'), timeout);
+            });
+            const read = async () => {
+                try {
+                    const response = await send(baseUrl + path, init);
+                    return await readResponse(response, binary);
+                } catch (cause) {
+                    if (cause instanceof LibraryError) throw cause;
+                    throw new LibraryError('network', { cause });
+                }
+            };
+            const entry = { users: 0, abort };
+            entry.promise = Promise.race([read(), stop]).finally(() => {
+                clearTimeout(timer);
+                if (pending.get(key) === entry) pending.delete(key);
+            });
+            if (key) pending.set(key, entry);
+            return entry;
+        }
+
+        return async function request(path, { signal, timeout, binary, etag, post } = {}) {
+            cancelled(signal);
+            const key = post ? null : JSON.stringify([path, etag]);
+            const init = { cache: 'no-store', ...post };
+            if (etag) init.headers = { 'If-None-Match': etag };
+            const entry = pending.get(key) || start(path, init, timeout, binary, key);
+            entry.users++;
+            let onAbort;
+            try {
+                if (!signal) return await entry.promise;
+                const stop = new Promise((_, reject) => {
+                    onAbort = () => reject(new LibraryError('cancelled'));
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    if (signal.aborted) onAbort();
+                });
+                return await Promise.race([entry.promise, stop]);
+            } finally {
+                if (onAbort) signal.removeEventListener('abort', onAbort);
+                if (--entry.users === 0 && signal && signal.aborted) {
+                    if (pending.get(key) === entry) pending.delete(key);
+                    entry.abort('cancelled');
+                }
+            }
+        };
+    }
+
+    function validId(value) {
+        return isCount(value) || (typeof value === 'string' && value.trim() && !/^\.{1,2}$/.test(value));
+    }
+
+    function song(item, fallbackId) {
+        expect(isRecord(item));
+        const id = item.id == null ? fallbackId : item.id;
+        expect(validId(id));
+        expect(typeof item.name === 'string' || (fallbackId != null && item.name == null));
+        return Object.freeze({
+            id, name: item.name || '', type: 'cbnd',
+            durationSec: item.sec, instrumentGroups: item.group ?? 0, tempo: item.tempo ?? 20,
+            supportsLoop: item.loop === true, downloads: item.downloads || 0,
+            geo: item.geo || '', source: String(item.source ?? ''),
+            sourceType: item.sourceType ?? null, licenseType: item.licenseType ?? null
+        });
+    }
+
+    function pagePath({ page = 1, size = 12, query = '', sort = 'time', order = 'desc' }) {
+        check(Number.isSafeInteger(page) && page > 0 && Number.isSafeInteger(size) && size > 0, 'BAD_PAGE');
+        check(SORT_FIELDS.includes(sort) && ['asc', 'desc'].includes(order), 'BAD_SORT');
+        const q = String(query).trim();
+        const prefix = q ? '/api/search?q=' + encodeURIComponent(q) + '&' : '/api/songs?';
+        return prefix + 'page=' + page + '&size=' + size + '&sort=' + sort + '&order=' + order;
+    }
+
+    function normalizePage(body) {
+        expect(body.ok === true && Array.isArray(body.items));
+        expect(body.total == null || isCount(body.total));
+        expect(body.totalPages == null || isCount(body.totalPages));
+        expect(body.sha256 == null || typeof body.sha256 === 'string');
+        return Object.freeze({
+            items: Object.freeze(body.items.map(item => song(item))),
+            total: body.total || 0, totalPages: body.totalPages || 1
+        });
+    }
+
+    function limitedSet(map, key, value, limit) {
+        map.delete(key);
+        map.set(key, value);
+        if (map.size > limit) map.delete(map.keys().next().value);
+    }
+
+    function createPages(request, baseUrl, storage) {
+        const pages = new Map();
+        const storageKey = 'cbnd_api_pages_v2:' + baseUrl;
+        let saved = new Map();
+        if (storage) {
+            try {
+                const entries = JSON.parse(storage.getItem(storageKey));
+                if (Array.isArray(entries)) saved = new Map(entries.slice(-60));
+            } catch (_) { /* 禁用存储或旧缓存损坏时仅用内存。 */ }
+        }
+        function restore(path) {
+            const record = saved.get(path);
+            if (record && typeof record.etag === 'string' && record.etag) {
+                try {
+                    return { ...record, value: normalizePage(record.body) };
+                } catch (_) { saved.delete(path); }
+            }
+        }
+        function save(path, record) {
+            limitedSet(pages, path, record, 30);
+            if (!storage) return;
+            if (record.etag) {
+                limitedSet(saved, path, { etag: record.etag, body: record.body }, 60);
+            } else if (!saved.delete(path)) return;
+            try { storage.setItem(storageKey, JSON.stringify([...saved])); } catch (_) {}
+        }
+        return async function page(params = {}, { signal, onCached } = {}) {
+            cancelled(signal);
+            const path = pagePath(params);
+            const local = pages.get(path);
+            const hit = local || restore(path);
+            if (hit && onCached) onCached(hit.value);
+            // 指纹查询与原 URL 是不同的资源，不能混用 ETag。
+            const fp = local && local.body.sha256;
+            const url = fp ? path + '&sha256=' + encodeURIComponent(fp) : path;
+            let response;
+            try {
+                response = await request(url, { signal, etag: !fp && hit && hit.etag });
+                if (response.status === 304 || response.body.unchanged === true) {
+                    if (hit) {
+                        limitedSet(pages, path, hit, 30);
+                        return hit.value;
+                    }
+                    // 缓存已被清空时无条件重取一次，避免把空响应当作空页。
+                    response = await request(path, { signal });
+                }
+            } catch (error) {
+                if (hit && (error.kind === 'network' || error.kind === 'timeout')) {
+                    return { ...hit.value, stale: true };
+                }
+                throw error;
+            }
+            cancelled(signal);
+            const { body, etag } = response;
+            expect(body && body.unchanged !== true);
+            const value = normalizePage(body);
+            if ((params.page || 1) <= value.totalPages) {
+                save(path, { value, body, etag: fp ? null : etag });
+            }
+            return value;
+        };
+    }
+
+    function normalizeRights(raw = {}) {
+        const length = Number(raw.sourceMaxLen);
+        const types = Array.isArray(raw.sourceRequiredFor) ? raw.sourceRequiredFor.map(Number) : [];
+        return {
+            sourceMaxLen: Number.isSafeInteger(length) && length > 0 && length <= 0x7fffffff
+                ? length : DEFAULT_RIGHTS.sourceMaxLen,
+            sourceRequiredFor: types.length && types.every(n => [1, 2, 3, 4].includes(n))
+                ? types : DEFAULT_RIGHTS.sourceRequiredFor
+        };
+    }
+
+    function validateRights(fields, rules = DEFAULT_RIGHTS) {
+        const st = String(fields.sourceType ?? '').trim();
+        const lt = String(fields.licenseType ?? '').trim();
+        const source = String(fields.source ?? '').trim();
+        check(st, 'MISSING_SOURCE_TYPE');
+        check(/^[1-4]$/.test(st), 'INVALID_SOURCE_TYPE');
+        check(lt, 'MISSING_LICENSE_TYPE');
+        check(/^[1-8]$/.test(lt), 'INVALID_LICENSE_TYPE');
+        check(source || !rules.sourceRequiredFor.includes(Number(st)), 'MISSING_SOURCE');
+        check([...source].length <= rules.sourceMaxLen, 'SOURCE_TOO_LONG');
+        return { sourceType: Number(st), licenseType: Number(lt), source };
+    }
+
+    function createClient(options = {}) {
+        const baseUrl = (options.baseUrl || DEFAULT_BASE).replace(/\/+$/, '');
+        const times = { ...TIMEOUTS, ...options.timeouts };
+        const send = options.fetch || ((url, init) => fetch(url, init));
+        const transport = createTransport(baseUrl, send);
+        const request = (path, config) => transport(path, { timeout: times.request, ...config });
+        const page = createPages(request, baseUrl, options.storage);
+
+        async function json(path, config) {
+            const { body } = await request(path, config);
+            expect(body);
+            return body;
+        }
+        async function health({ signal } = {}) {
+            const { count } = await json('/api/health', { signal, timeout: times.health });
+            expect(isCount(count));
+            return { count };
+        }
+        async function random(count = 5, { signal } = {}) {
+            check(Number.isSafeInteger(count) && count > 0, 'BAD_COUNT');
+            const body = await json('/api/random?count=' + count, { signal });
+            const items = body.data || body.items;
+            expect(Array.isArray(items));
+            return items.map(item => song(item));
+        }
+        async function detail(id, { signal } = {}) {
+            check(validId(id), 'BAD_ID');
+            const body = await json('/api/song/' + encodeURIComponent(id), { signal });
+            return song(body.data, id);
+        }
+        async function download(id, { signal } = {}) {
+            check(validId(id), 'BAD_ID');
+            const buffer = await request('/api/download/' + encodeURIComponent(id),
+                { signal, timeout: times.download, binary: true });
+            expect(buffer instanceof ArrayBuffer);
+            return buffer;
+        }
+        async function announcements({ limit = 5, offset = 0, signal } = {}) {
+            check(isCount(limit) && limit > 0 && isCount(offset), 'BAD_PAGE');
+            const { data } = await json('/api/announcements?limit=' + limit + '&offset=' + offset, { signal });
+            expect(isRecord(data) && isCount(data.total) && Array.isArray(data.items));
+            for (const item of data.items) {
+                expect(isRecord(item) && (item.items == null || Array.isArray(item.items)));
+                expect((item.items || []).every(isRecord));
+            }
+            return data;
+        }
+        async function quota({ signal } = {}) {
+            const { data } = await json('/api/upload/quota', { signal, timeout: times.quota });
+            expect(isRecord(data));
+            return { ...data, rights: normalizeRights(data.rights || {}) };
+        }
+        async function checkUpload(sha256, { signal } = {}) {
+            check(/^[a-f0-9]{64}$/.test(sha256), 'BAD_SHA256');
+            const body = await json('/api/upload/check?sha256=' + sha256, { signal });
+            expect(typeof body.exists === 'boolean');
+            return { exists: body.exists, where: body.where, message: body.message };
+        }
+
+        let submitting = false;
+        async function submit({ name, bytes, ...fields }, { signal, rights, onUploading } = {}) {
+            check(!submitting, 'UPLOAD_IN_PROGRESS');
+            check(typeof name === 'string' && name.trim(), 'MISSING_NAME');
+            check(bytes instanceof Uint8Array && bytes.length > 0, 'EMPTY_BODY');
+            check(bytes.length <= MAX_BYTES, 'PAYLOAD_TOO_LARGE');
+            const { sourceType, licenseType, source } = validateRights(fields, rights);
+            cancelled(signal);
+            submitting = true;
+            try {
+                // 保留原版尽力预检。取消或明确查重时绝不进入 POST，也不重试 POST。
+                const payload = bytes.slice();
+                let digest;
+                try {
+                    digest = await apiSha256Hex(payload);
+                    const result = await checkUpload(digest, { signal });
+                    if (result.exists) return { duplicate: true, ...result };
+                } catch (error) {
+                    if (error.kind === 'cancelled') throw error;
+                    if (error.kind !== 'http') digest = null;
+                }
+                cancelled(signal);
+                if (onUploading) onUploading();
+                const headers = { 'Content-Type': 'application/octet-stream' };
+                if (digest) headers['X-Content-Sha256'] = digest;
+                const path = '/api/upload?name=' + encodeURIComponent(name.trim() + '.cbnd')
+                    + '&sourceType=' + sourceType + '&licenseType=' + licenseType
+                    + (source ? '&source=' + encodeURIComponent(source) : '');
+                const result = await json(path, {
+                    signal, timeout: times.upload,
+                    post: { method: 'POST', headers, body: payload }
+                });
+                return {
+                    duplicate: false, pending: result.status === 'pending',
+                    id: result.id, name: result.name || name, quota: result.quota
+                };
+            } finally {
+                submitting = false;
+            }
+        }
+        return { baseUrl, health, page, random, detail, download, announcements, quota, checkUpload, submit };
+    }
+
+    // 沿用项目原有摘要实现，在不提供 Web Crypto 的离线页面也能预检。
+    async function apiSha256Hex(bytes){
+        const subtle=(typeof crypto!=='undefined'&&crypto.subtle)?crypto.subtle:null;
+        if(subtle){
+            const buf=await subtle.digest('SHA-256',bytes);
+            return Array.from(new Uint8Array(buf))
+                .map(b=>b.toString(16).padStart(2,'0')).join('');
+        }
+        return apiSha256HexFallback(bytes);
+    }
+    function apiSha256HexFallback(bytes){
+        const K=[
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+        ];
+        let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+        const len=bytes.length;
+        const withOne=len+1;
+        const blocks=Math.ceil((withOne+8)/64);
+        const total=blocks*64;
+        const msg=new Uint8Array(total);
+        msg.set(bytes);
+        msg[len]=0x80;
+        const dv=new DataView(msg.buffer);
+        const bitLenHi=Math.floor(len*8/0x100000000);
+        const bitLenLo=(len*8)>>>0;
+        dv.setUint32(total-8,bitLenHi);
+        dv.setUint32(total-4,bitLenLo);
+        const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+        for(let i=0;i<total;i+=64){
+            const w=new Array(64);
+            for(let t=0;t<16;t++)w[t]=dv.getUint32(i+t*4);
+            for(let t=16;t<64;t++){
+                const s0=rotr(w[t-15],7)^rotr(w[t-15],18)^(w[t-15]>>>3);
+                const s1=rotr(w[t-2],17)^rotr(w[t-2],19)^(w[t-2]>>>10);
+                w[t]=(w[t-16]+s0+w[t-7]+s1)>>>0;
+            }
+            let [a,b,c,d,e,f,g,h]=H;
+            for(let t=0;t<64;t++){
+                const S1=rotr(e,6)^rotr(e,11)^rotr(e,25);
+                const ch=(e&f)^((~e)&g);
+                const temp1=(h+S1+ch+K[t]+w[t])>>>0;
+                const S0=rotr(a,2)^rotr(a,13)^rotr(a,22);
+                const maj=(a&b)^(a&c)^(b&c);
+                const temp2=(S0+maj)>>>0;
+                h=g;g=f;f=e;e=(d+temp1)>>>0;
+                d=c;c=b;b=a;a=(temp1+temp2)>>>0;
+            }
+            H=[(H[0]+a)>>>0,(H[1]+b)>>>0,(H[2]+c)>>>0,(H[3]+d)>>>0,
+               (H[4]+e)>>>0,(H[5]+f)>>>0,(H[6]+g)>>>0,(H[7]+h)>>>0];
+        }
+        return H.map(x=>x.toString(16).padStart(8,'0')).join('');
+    }
+
+    return Object.freeze({ createClient, createLatest, LibraryError, SORT_FIELDS, DEFAULT_RIGHTS, validateRights });
+})();
+
+if (typeof module !== 'undefined' && module.exports) module.exports = CBNoteLibrary;
