@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import core from '../core.js';
 import { startBrowser } from './browser.mjs';
-import { loop, noteSet } from './fixtures.mjs';
+import { loop, noteSet, nbs, cbnd, nbsPulse, twoTracks, pulses } from './fixtures.mjs';
 
 const notes = [
     ...noteSet, ...noteSet, // 重复、同刻异力度、跨八度、打击乐、未知乐器
@@ -26,6 +26,25 @@ for (const marker of [null,loop]) {
 const base = await startBrowser(true);
 try {
     const page = await base.page('dev.html');
+    const imports=[
+        ...[true,false].flatMap(snap=>[pulses(800),twoTracks()].map(bytes=>['midi',bytes,snap])),
+        ...[nbs,...['classic',1,2,3,4,5,6].map(nbsPulse)].map(bytes=>['nbs',bytes]),
+        ['cbnd',cbnd],['cbnd',cbnd.subarray(0,-3)]
+    ];
+    for (const [type,bytes,snap] of imports) {
+        const expected=await page.evaluate(({type,bytes,snap})=>{
+            const buffer=Uint8Array.from(bytes).buffer;
+            if(type==='midi'){
+                // 旧版在解析器内翻译默认标题，新版由页面生成。单独排除这个展示字段。
+                return {...parseMIDI(buffer,snap),songName:''};
+            }
+            return type==='nbs'?parseNBS(buffer):parseCBND(buffer);
+        },{type,bytes:[...bytes],snap});
+        const read={midi:core.parseMIDI,nbs:core.parseNBS,cbnd:core.parseCBND}[type];
+        assert.deepEqual(read(Uint8Array.from(bytes).buffer,snap),expected,type);
+    }
+    console.log('三种格式的音符与元数据一致（不含 MIDI 默认标题）',imports.length,'组');
+
     const expected = await page.evaluate(({notes,cases}) => {
         currentNotes=notes;
         return cases.map(options => {

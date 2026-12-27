@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import core from '../core.js';
-import { loop, cbnd, midi, nbs, noteSet, pulses } from './fixtures.mjs';
+import { loop, cbnd, midi, nbs, noteSet, pulses, nbsPulse, twoTracks } from './fixtures.mjs';
 
 function frozen(value) {
     if (value && typeof value === 'object') {
@@ -48,6 +48,27 @@ test('MIDI 对齐、变速、通道和鼓映射均可脱离浏览器', () => {
     const offGrid = bufferOf(midi([5,144,66,100, 1,128,66,0],12));
     assert.equal(core.parseMIDI(offGrid,false).notes[0].tick,4);
     assert.notEqual(core.parseMIDI(offGrid,true).tempo,20);
+});
+
+test('跨轨速度变化对齐触发点，播放时间仍按每秒 20 个 tick', () => {
+    for (const enableSnap of [true,false]) {
+        const score=core.parseScore(bufferOf(twoTracks()),'midi',{enableSnap});
+        assert.deepEqual(score.notes.map(n=>n.tick),enableSnap?[5,26]:[4,22]);
+        assert.deepEqual(score.notes.map(n=>[n.key,n.instrument]),[[30,7],[42,2]]);
+        assert.equal(score.timePerTick,50);
+    }
+});
+
+test('NBS 旧式头部与版本 1 至 6，区分力度、声像、微调及循环字段', () => {
+    for (const version of ['classic',1,2,3,4,5,6]) {
+        const score=core.parseScore(bufferOf(nbsPulse(version)),'nbs');
+        const extended=version>=4;
+        assert.equal(score.version,version==='classic'?1:version);
+        assert.deepEqual(score.notes.map(n=>[n.tick,n.key,n.velocity,n.panning,n.pitch]),
+            [extended?[1,54,81,10,12]:[1,54,100,0,0]]);
+        assert.deepEqual(score.loop,extended?{enabled:true,startTick:1,totalLoops:3,songLength:2}:null);
+        assert.equal(score.timePerTick,80);
+    }
 });
 
 test('读取旧 NBS v5，保留作者、速度、力度、循环，冻结后可按原字节导出', () => {
