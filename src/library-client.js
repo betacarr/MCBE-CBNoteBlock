@@ -207,9 +207,10 @@ const CBNoteLibrary = (() => {
             }
         }
         function save(path, record) {
-            limitedSet(pages, path, record, 30);
+            if (record) limitedSet(pages, path, record, 30);
+            else pages.delete(path);
             if (!storage) return;
-            if (record.etag) {
+            if (record && record.etag) {
                 limitedSet(saved, path, { etag: record.etag, body: record.body }, 60);
             } else if (!saved.delete(path)) return;
             try { storage.setItem(storageKey, JSON.stringify([...saved])); } catch (_) {}
@@ -217,6 +218,7 @@ const CBNoteLibrary = (() => {
         return async function page(params = {}, { signal, onCached } = {}) {
             cancelled(signal);
             const path = pagePath(params);
+            const requestedPage = params.page || 1;
             const local = pages.get(path);
             const hit = local || restore(path);
             if (hit && onCached) onCached(hit.value);
@@ -226,6 +228,7 @@ const CBNoteLibrary = (() => {
             let response;
             try {
                 response = await request(url, { signal, etag: !fp && hit && hit.etag });
+                cancelled(signal);
                 if (response.status === 304 || response.body.unchanged === true) {
                     if (hit) {
                         limitedSet(pages, path, hit, 30);
@@ -244,9 +247,8 @@ const CBNoteLibrary = (() => {
             const { body, etag } = response;
             expect(body && body.unchanged !== true);
             const value = normalizePage(body);
-            if ((params.page || 1) <= value.totalPages) {
-                save(path, { value, body, etag: fp ? null : etag });
-            }
+            // 曲库缩页时同时淘汰内存和会话中的越界旧页。
+            save(path, requestedPage <= value.totalPages ? { value, body, etag: fp ? null : etag } : null);
             return value;
         };
     }
@@ -329,9 +331,18 @@ const CBNoteLibrary = (() => {
         }
         async function checkUpload(sha256, { signal } = {}) {
             check(/^[a-f0-9]{64}$/.test(sha256), 'BAD_SHA256');
-            const body = await json('/api/upload/check?sha256=' + sha256, { signal });
-            expect(typeof body.exists === 'boolean');
-            return { exists: body.exists, where: body.where, message: body.message };
+            let body;
+            try {
+                body = await json('/api/upload/check?sha256=' + sha256, { signal });
+            } catch (error) {
+                // 明确的重复错误同样是预检结论，不能当成服务不可用而继续上传。
+                const codes = ['DUPLICATE', 'DUPLICATE_IN_LIBRARY', 'DUPLICATE_IN_REVIEW'];
+                const message = [error.code, error.serverMessage].find(value => codes.includes(value));
+                if (!message) throw error;
+                return { exists: true, where: message === 'DUPLICATE_IN_REVIEW' ? 'review' : 'library', message };
+            }
+            expect(typeof body.exists === 'boolean' || body.exists === 1 || body.exists === 0);
+            return { exists: !!body.exists, where: body.where, message: body.message };
         }
 
         let submitting = false;
@@ -345,7 +356,7 @@ const CBNoteLibrary = (() => {
             submitting = true;
             try {
                 // 保留原版尽力预检。取消或明确查重时绝不进入 POST，也不重试 POST。
-                const payload = bytes.slice();
+                const payload = new Uint8Array(bytes);
                 let digest;
                 try {
                     digest = await apiSha256Hex(payload);
