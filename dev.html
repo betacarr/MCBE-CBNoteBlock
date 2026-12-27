@@ -5370,19 +5370,26 @@ function apiRightsError(msg){
     e.rights=true;
     return e;
 }
-function apiReadRights(){
-    const stEl=document.getElementById('apiUploadSourceType');
-    const ltEl=document.getElementById('apiUploadLicenseType');
-    const srcEl=document.getElementById('apiUploadSource');
-    const st=stEl?String(stEl.value||'').trim():'';
-    const lt=ltEl?String(ltEl.value||'').trim():'';
+// 用原始值判断草稿是否变化。去空格、补默认标题和校验只用于生成请求。
+function apiReadUploadDraft(){
+    const read=id=>document.getElementById(id)?.value??'';
+    return {
+        name:read('apiUploadName'),
+        sourceType:read('apiUploadSourceType'),
+        licenseType:read('apiUploadLicenseType'),
+        source:read('apiUploadSource')
+    };
+}
+function apiReadRights(draft=apiReadUploadDraft()){
+    const st=draft.sourceType.trim();
+    const lt=draft.licenseType.trim();
     if(!st)throw apiRightsError(t("1ea4"));
     if(!/^[1-4]$/.test(st))throw apiRightsError(t("422d"));
     if(!lt)throw apiRightsError(t("a56a"));
     if(!/^[1-8]$/.test(lt))throw apiRightsError(t("c114"));
     const sourceType=Number(st);
     const licenseType=Number(lt);
-    let source=srcEl?String(srcEl.value||'').trim():'';
+    const source=draft.source.trim();
     if(apiRightsRequired(sourceType)&&!source)throw apiRightsError(t("4620"));
     if([...source].length>apiRights.sourceMaxLen)throw apiRightsError(t("5331"));
     return {sourceType:sourceType,licenseType:licenseType,source:source};
@@ -5506,15 +5513,14 @@ async function apiUploadCurrentSong({signal}={}){
         if(binary.length>maxBytes){
             throw new Error(t("d7f1",{kb:Math.round(binary.length/1024)}));
         }
-        const nameInput=document.getElementById('apiUploadName');
-        const typedName=nameInput?String(nameInput.value||'').trim():'';
-        const rawName=typedName
+        const draft=apiReadUploadDraft();
+        const rawName=draft.name.trim()
             || String(originalFileName||'').trim()
             || String(currentSongName||'').trim()
             || 'upload';
         // 默认名称已经去过一次文件后缀，例如 A.mix.mid 对应 A.mix.cbnd。
         const songName=rawName===originalFileName?rawName:stripFileExt(rawName)||'upload';
-        const rights=apiReadRights();
+        const rights=apiReadRights(draft);
         // W.5 上传前预检：本地算 sha256 先问服务端
         setStatus('<span style="color:var(--text-muted);">'+t("3324")+'</span>');
         let digest=null;
@@ -5562,6 +5568,9 @@ async function apiUploadCurrentSong({signal}={}){
         if(!isCurrent())return;
         const j=result.body;
         if(!result.ok||j?.ok!==true)throw new Error(apiErrDescribe(j?.error,result.status));
+        // 同一曲谱也能继续编辑。回执照常显示，只有提交时的草稿仍未改变才清空授权字段。
+        const latest=apiReadUploadDraft();
+        if(Object.keys(draft).every(key=>draft[key]===latest[key]))apiResetRights();
         const pending = (j.status==='pending');
         const songName2 = j.name || songName;
         if(pending){
@@ -5570,12 +5579,10 @@ async function apiUploadCurrentSong({signal}={}){
                 '<br><span style="color:var(--text-muted);font-size:.9em;">'+
                 escapeHtml(t("ba38",{id:j.id||'-'}))+'</span></span>');
             showToast(t("82c9",{name:songName2}),'ok');
-            apiResetRights();
         }else{
             setStatus('<span style="color:var(--text-success);">'+escapeHtml(t("ff50",{name:songName2}))+
                 (j.quota?t("7188",{remaining:j.quota.remaining,max:j.quota.maxPerHour}):'')+'</span>');
             showToast(t("ff50",{name:songName2}),'ok');
-            apiResetRights();
             try{
                 await apiRenderPage(1);
             }catch(_){}
