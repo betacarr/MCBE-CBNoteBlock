@@ -4973,13 +4973,13 @@ async function apiRenderPage(page){
     apiTotal=result.total;
     apiTotalPages=result.totalPages;
 }
-function apiPaintPage(page,data){
+function apiPaintPage(page,data,{labelsOnly=false}={}){
     const listEl=document.getElementById('playlistList');
     if(!listEl)return;
     const items=data.items||[];
     const totalPages=data.totalPages||1;
     if(page>totalPages)page=totalPages;
-    apiCurPage=page;
+    if(!labelsOnly)apiCurPage=page;
     if(items.length===0){
         listEl.innerHTML='<div style="color:var(--text-muted); padding:20px; text-align:center;">'
             +(apiQuery?t("59b8")+'<br><span style="font-size:12px;color:var(--text-secondary);">'+t("0362")+'</span>':t("9380"))+'</div>';
@@ -5058,6 +5058,7 @@ function apiPaintPage(page,data){
     }
     const info=document.getElementById('playlistPageInfo');
     if(info)info.textContent=t("8d79",{page:page,total:totalPages});
+    if(labelsOnly)return;
     const prev=document.getElementById('playlistPrev');
     const next=document.getElementById('playlistNext');
     if(prev)prev.disabled=(page<=1);
@@ -5298,7 +5299,7 @@ function refreshLibraryLabels(){
     const modal=document.getElementById('playlistModal');
     if(modal&&!modal.classList.contains('hidden')){
         const data=apiPageCache[apiPageCacheKey(apiCurPage,apiPageSize,apiQuery)];
-        if(data)apiPaintPage(apiCurPage,data);
+        if(data)apiPaintPage(apiCurPage,data,{labelsOnly:true});
     }
 }
 function apiRenderStatus(online){

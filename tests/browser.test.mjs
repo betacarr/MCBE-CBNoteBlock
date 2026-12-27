@@ -70,7 +70,9 @@ for (const file of ['dev.html','index.html']) {
             window.fetch=()=>{ requests++;throw Error('意外的联网操作'); };
             el('playlistModal').classList.remove('hidden');
             apiCachePage(1,apiPageSize,{items:[],totalPages:1,total:0},'');
-            apiOnline=true;
+            el('playlistJump').value='8';
+            el('apiUploadName').value='Draft';
+            el('apiUploadName').dispatchEvent(new Event('input'));
             wavProgress(0.45);
             resetCalls();
             for(const lang of ['zh-CN','zh-TW','ja','en','auto']){
@@ -84,7 +86,8 @@ for (const file of ['dev.html','index.html']) {
                         el('wfNoteCount').textContent===t('0cee',{n:4})&&
                         el('stats').textContent.includes(t('0cee',{n:4}))&&
                         el('playlistList').textContent===t('9380'),
-                    controls:JSON.stringify(WIZ)===wizard&&el('wavProgressText').textContent==='45%'
+                    controls:JSON.stringify(WIZ)===wizard&&el('wavProgressText').textContent==='45%'&&
+                        el('playlistJump').value==='8'&&el('apiUploadName').value==='Draft'
                 });
             }
             return {samples,requests,calls};
