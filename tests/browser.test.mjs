@@ -233,6 +233,49 @@ for (const file of ['dev.html','index.html']) {
         });
     }
 
+    if (!baseline) check('红石布局复用、失效与导出时告示牌更新', async page => {
+        await upload(page,nbs,'pulse.nbs');
+        const counts = await page.evaluate(() => {
+            const steps = [];
+            const step = fn => { resetCalls();fn();steps.push(calls.layout); };
+            const change = (id,value,event='change') => {
+                const el=document.getElementById(id);
+                el.value=value;
+                el.dispatchEvent(new Event(event));
+            };
+            step(() => change('rsRowLen','32')); // 未选格式
+            step(() => wizSetFromType('rs_structure_java'));
+            step(() => { wizRender();updateRedstoneInfo();wizSetFromType('rs_structure_be'); });
+            step(() => change('rsRowLen','48'));
+            step(() => change('rsNotesPerRow','8')); // 非 NBS 样式
+            step(() => change('rsStyle','nbs'));
+            step(() => change('rsRowLen','64'));
+            step(() => change('rsNotesPerRow','16'));
+            step(() => change('rsSupportBlock','stone','input')); // 规范化后仍为 stone
+            step(() => change('rsSupportBlock','gold_block','input'));
+            step(() => document.getElementById('enableVelocity').click());
+            step(() => document.querySelector('[name=targetPlatform][value=java]').click());
+            step(() => document.querySelector('[name=soundMode][value=harp]').click());
+            step(() => change('octaveShift','1'));
+            step(() => handleFile(currentFileArrayBuffer,'nbs')); // 相同设置，新文件
+            return steps;
+        });
+        assert.deepEqual(counts,[0,1,0,1,0,1,0,1,0,1,0,0,1,1,1]);
+        const sign = await page.evaluate(() => {
+            resetCalls();
+            const geometry=getRedstoneGeometry();
+            const text = layout => layout.blocks.find(b => b.t==='sign').text;
+            const first=buildCurrentRedstoneLayout();
+            setLanguage('zh-CN');
+            const second=buildCurrentRedstoneLayout();
+            return { first:text(first),second:text(second),cached:text(geometry),layout:calls.layout };
+        });
+        assert.match(sign.first,/Export time/);
+        assert.match(sign.second,/导出时间/);
+        assert.equal(sign.cached,'');
+        assert.equal(sign.layout,0);
+    });
+
     for (const size of [400,800]) {
         check('Java ' + size + ' 脉冲 · 红石导出与语言刷新调用次数', async (page,t) => {
             await page.check('[name=targetPlatform][value=java]');

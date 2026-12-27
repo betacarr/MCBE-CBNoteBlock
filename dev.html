@@ -1703,6 +1703,7 @@ function loadScore(arrayBuffer,fileType,enableSnap=document.getElementById('enab
     currentFileArrayBuffer=arrayBuffer;
     currentFileType=fileType;
     document.getElementById('enableSnap').disabled=fileType!=='midi';
+    redstoneCache=null;
     currentNotes=result.notes;
     currentSongName=displaySongName(fileType,result.songName);
     currentSongAuthor=result.songAuthor;
@@ -4694,19 +4695,20 @@ async function rsBuildRedstoneMcWorld(layout,worldName,meta){
     return{bytes:zip.build(),chunkCount,entryCount:entries.length};
 }
 // V.7 红石导出入口
+// 只保留当前曲谱最近一次布局。平台、计分板名、力度和语言不影响方块位置。
+let redstoneCache=null;
 function getRedstoneOptions(){
-    var el=document.getElementById('rsRowLen');
-    var rowSpan=el?rsNormalizeRowSpan(el.value):64;
-    var sbEl=document.getElementById('rsSupportBlock');
-    var supportBlock=rsNormalizeBlockId(sbEl?sbEl.value:'');
-    var stEl=document.getElementById('rsStyle');
-    var style=rsNormalizeStyle(stEl?stEl.value:'');
-    var npEl=document.getElementById('rsNotesPerRow');
-    var notesPerRow=rsNormalizeNotesPerRow(npEl?npEl.value:'');
-    return{msPerTick:previewTimePerTick||50,rowSpan:rowSpan,supportBlock:supportBlock,
-           octaveShift:parseInt(document.getElementById('octaveShift').value,10)||0,
-           soundMode:document.querySelector('input[name="soundMode"]:checked').value,
-           signText:getRedstoneSignText(),style:style,notesPerRow:notesPerRow};
+    const style=rsNormalizeStyle(document.getElementById('rsStyle').value);
+    const mode=document.querySelector('input[name="soundMode"]:checked').value;
+    return {
+        msPerTick:previewTimePerTick||50,
+        octaveShift:parseInt(document.getElementById('octaveShift').value,10)||0,
+        soundMode:mode==='harp'?'harp':'multi',
+        supportBlock:rsNormalizeBlockId(document.getElementById('rsSupportBlock').value),
+        style,
+        rowSpan:style==='default'?rsNormalizeRowSpan(document.getElementById('rsRowLen').value):64,
+        notesPerRow:style==='nbs'?rsNormalizeNotesPerRow(document.getElementById('rsNotesPerRow').value):20
+    };
 }
 function getRedstoneSignText(){
     var now=new Date();
@@ -4758,30 +4760,41 @@ function rsSignTextToBedrockLines(text){
     for(var i=0;i<4;i++)out.push(parts[i]||'');
     return out;
 }
-function buildCurrentRedstoneLayout(){
+function getRedstoneGeometry(){
     if(!currentNotes.length)return null;
-    return buildRedstoneLayout(currentNotes,getRedstoneOptions());
+    const options=getRedstoneOptions();
+    if(!redstoneCache||redstoneCache.notes!==currentNotes||
+        Object.keys(options).some(key=>options[key]!==redstoneCache.options[key])){
+        const layout=buildRedstoneLayout(currentNotes,options);
+        redstoneCache={notes:currentNotes,options,layout};
+    }
+    return redstoneCache.layout;
+}
+function buildCurrentRedstoneLayout(){
+    const layout=getRedstoneGeometry();
+    if(!layout)return null;
+    // 按导出时的语言和时钟生成告示牌，不写回缓存或影响并行的其他导出。
+    const text=getRedstoneSignText();
+    return {...layout,blocks:layout.blocks.map(b=>b.t==='sign'?{...b,text}:b)};
 }
 function updateRedstoneInfo(){
-    var el=document.getElementById('rsInfo');
-    if(!el)return;
-    var sbEl=document.getElementById('rsSupportBlock');
-    var warnEl=document.getElementById('rsBlockWarn');
-    if(warnEl){
-        var raw=sbEl?String(sbEl.value||'').trim():'';
-        warnEl.style.display=raw?'inline':'none';
-    }
-    if(!currentNotes||currentNotes.length===0){el.textContent='';return;}
+    const el=document.getElementById('rsInfo');
+    if(!currentNotes.length||!wizTypeValue().startsWith('rs_')){el.textContent='';return;}
     try{
-        var L=buildCurrentRedstoneLayout();
-        if(!L){el.textContent=t("0507");return;}
-        var s=L.stats;
-        if(s.nbsClassic){
-            el.textContent=t("8bd7",{n:s.noteCount,r:s.repeaters,d:s.dustCells,layers:s.layers,size:L.size.join('x'),max:s.maxSim,cap:s.slotsPerStep,block:s.supportBlock,skipped:(s.skipped>0?t("2a88",{n:s.skipped}):'')});
-            return;
-        }
-        el.textContent=t("f078",{n:s.noteCount,r:s.steps,d:s.dustCells,rows:s.rows,size:L.size.join('x'),rowWidth:(s.rowWidthsOk?t("7aae",{w:s.rowSpan}):t("18e9",{n:s.rowPadShort})),block:s.supportBlock,skipped:(s.skipped>0?t("2a88",{n:s.skipped}):''),dropped:(s.dropped>0?t("d14c",{n:s.dropped}):'')});
+        renderRedstoneInfo(getRedstoneGeometry());
     }catch(e){el.textContent='';}
+}
+function renderRedstoneInfo(L){
+    const el=document.getElementById('rsInfo');
+    const raw=document.getElementById('rsSupportBlock').value.trim();
+    document.getElementById('rsBlockWarn').style.display=raw?'inline':'none';
+    if(!L){el.textContent=t("0507");return;}
+    var s=L.stats;
+    if(s.nbsClassic){
+        el.textContent=t("8bd7",{n:s.noteCount,r:s.repeaters,d:s.dustCells,layers:s.layers,size:L.size.join('x'),max:s.maxSim,cap:s.slotsPerStep,block:s.supportBlock,skipped:(s.skipped>0?t("2a88",{n:s.skipped}):'')});
+        return;
+    }
+    el.textContent=t("f078",{n:s.noteCount,r:s.steps,d:s.dustCells,rows:s.rows,size:L.size.join('x'),rowWidth:(s.rowWidthsOk?t("7aae",{w:s.rowSpan}):t("18e9",{n:s.rowPadShort})),block:s.supportBlock,skipped:(s.skipped>0?t("2a88",{n:s.skipped}):''),dropped:(s.dropped>0?t("d14c",{n:s.dropped}):'')});
 }
 function checkRedstoneFeasibility(L){
     if(!L)return null;
@@ -4831,8 +4844,7 @@ async function doExportRedstone(kind){
     var warn=checkRedstoneFeasibility(L);
     if(warn&&!confirm(warn+'\n\n'+t("97f1")))return;
     if(kind==='java_structure'){
-        var jb=L.blocks.map(function(b){return Object.assign({},b,{x:b.x,y:b.y,z:b.z});});
-        var root=rsJavaStructureNBT(L.size,jb);
+        var root=rsJavaStructureNBT(L.size,L.blocks);
         var gz=await gzipBytes(serializeNBTCompound(root));
         downloadBlobBytes(gz,javaNbtFileName());
     }else if(kind==='bedrock_structure'){
