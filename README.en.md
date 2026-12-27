@@ -31,7 +31,7 @@ To explore an example without a score, select **Commands** or **Redstone**, clic
 
 - **Multiple input formats** – `.mid` / `.midi` / `.nbs` / `.cbnd`, with notes, instruments, velocities and loop markers parsed automatically.
 - **Both editions** – generates the matching `playsound` commands for **Bedrock BE 1.19+** and **Java JE 1.13+**.
-- **Accurate commands** – pitch and timing match the source; three timbre modes: **instrument mapping**, **Harp Only**, and **custom sound**.
+- **Accurate commands** – choose **Default mapping**, **Similar mapping**, **Harp Only** or **Custom sound**.
 - **Velocity support** – optionally keep MIDI velocities by grouping notes into volume tiers (increases command block count).
 - **Live preview** – built-in Web Audio synth, adjustable playback speed, click/drag the progress bar to seek.
 - **3D view** – inspect the build in orthographic, top or perspective view, reveal lower layers, follow playback and save PNG snapshots.
@@ -98,7 +98,8 @@ Use **Choose a file** under **Open a score**, or drop a `.mid`, `.midi`, `.nbs` 
   - **BE 1.19+** – Bedrock command syntax, supports custom sounds.
   - **JE 1.13+** – Java command syntax, uses `minecraft:block.note_block.*`.
 - **Timbre mode**
-  - **Instrument mapping** – map MIDI programs / NBS instrument IDs to game sounds.
+  - **Default mapping** – map MIDI programs or NBS instruments to game sounds.
+  - **Similar mapping** – layer game sounds by MIDI program or percussion key. Changing the mapping reads the original MIDI while keeping the playback position and submission draft.
   - **Harp Only** – collapse all melodic instruments to harp; fewer commands.
   - **Custom sound** – Bedrock only, e.g. `note.pling`; affects command generation only, not preview.
 - **Octave shift** – transpose everything by up to ±4 octaves.

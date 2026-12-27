@@ -1206,7 +1206,8 @@
                     <h2 data-i18n="musicSettings"></h2>
                     <label class="check" id="snapRow"><input type="checkbox" id="enableSnap" checked><span data-i18n="snapMidi"></span></label>
                     <div id="toneModes" role="radiogroup" data-i18n-aria="tone">
-                        <label><input type="radio" name="soundMode" value="multi" checked><span data-i18n="fc91"></span></label>
+                        <label><input type="radio" name="soundMode" value="multi" checked><span data-i18n="3a2e"></span></label>
+                        <label><input type="radio" name="soundMode" value="similar"><span data-i18n="4446"></span></label>
                         <label><input type="radio" name="soundMode" value="harp"><span data-i18n="harpOnly"></span></label>
                         <label id="customMode"><input type="radio" name="soundMode" value="custom"><span data-i18n="99eb"></span></label>
                     </div>
@@ -2686,18 +2687,13 @@ let chainCmdByTick=new Map();
 // I.3 重新渲染并恢复状态
 function updateRenderAndRestoreState(){
     if(!currentNotes.length)return;
-    const wasPlaying=isPlaying;
-    const currentTick=previewCurrentTick;
-    const prepared=prepareResults(currentNotes,currentLoop);
-    if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
-    renderResults(prepared,previewSongLength,previewTimePerTick);
-    studio?.refresh();
-    previewCurrentTick=Math.min(currentTick,previewSongLength-1);
-    if(previewCurrentTick<0)previewCurrentTick=0;
-    updateProgressVisual(previewCurrentTick);
-    if(wasPlaying)startPreview();
-    else{
-        document.getElementById('stopBtn').disabled=previewCurrentTick===0;
+    let reset;
+    if(updateScoreOptions(studioOptions(),({score,compiled})=>{
+        const prepared=prepareResults(score.notes,score.loop,compiled);
+        renderResults(prepared,score.songLength,score.timePerTick);
+        reset=studio?.prepareView();
+    },saveScoreState,{resetPlayer:true})){
+        studio?.updateLayout(reset);
         syncPlaybackButtons();
     }
 }
@@ -3473,7 +3469,7 @@ function applyShareParamsObj(v){
     }
     let mode=v.mode;
     if(mode==='custom'&&!customSoundAllowed())mode='multi';
-    if(mode==='multi'||mode==='harp'||mode==='custom'){
+    if(mode==='multi'||mode==='similar'||mode==='harp'||mode==='custom'){
         const el=document.querySelector('input[name="soundMode"][value="'+mode+'"]');
         if(el){el.disabled=false;el.checked=true;applied=true;}
         const ci=document.getElementById('customSoundInput');
@@ -3644,7 +3640,7 @@ function loadAndParseBuffer(arrayBuffer,fileType,fileName,origin,autoPlay,songId
         },saveScoreState()))return false;
     }catch(error){
         syncScoreInput();
-        reportError(t(candidate?'edaa':'88fc')+(error?.message||error),{el:currentNotes.length?null:'stats'});
+        reportError(t(candidate?'edaa':'88fc')+scoreErrorText(error),{el:currentNotes.length?null:'stats'});
         return false;
     }
     if(!realign){
@@ -4829,13 +4825,13 @@ function getExportData(targetPlatform){
 function doExportText(){
     if(!lastChainCmds.length){showToast(t("f295"),'warn');return;}
     const platform=document.getElementById('targetPlatform').value;
-    const harpOnly=document.querySelector('input[name="soundMode"]:checked').value==='harp';
+    const exportModeLabel=soundModeLabel(document.querySelector('input[name="soundMode"]:checked').value);
     const sbName=getScoreboardName();
     let content;
     if(platform==='java'){
-        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
+        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
     }else{
-        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
+        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
     }
     for(let i=0;i<lastChainCmds.length;i++){
         const c=lastChainCmds[i];
@@ -8026,7 +8022,7 @@ function initStudio(){
             const range=el(id),val=data[id],steps=(val-Number(range.min))/Number(range.step);
             if(!Number.isFinite(val)||val<Number(range.min)||val>Number(range.max)||Math.abs(steps-Math.round(steps))>1e-6)return false;
         }
-        return ['multi','harp','custom'].includes(data.soundMode)&&
+        return ['multi','similar','harp','custom'].includes(data.soundMode)&&
             !(data.targetPlatform==='java'&&(data.soundMode==='custom'||data.structureFormat==='world'))&&
             typeof data.customSoundInput==='string'&&sanitizeCustomSound(data.customSoundInput)===data.customSoundInput&&
             typeof data.scoreboardName==='string'&&sanitizeScoreboardName(data.scoreboardName)===data.scoreboardName&&

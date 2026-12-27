@@ -1,0 +1,153 @@
+// 从磁盘独立打开两种 UI 的编辑页和单文件页，联网能力只由本地替身提供。
+import test,{before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {chromium} from 'playwright-core';
+import {mkdtempSync,copyFileSync,rmSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createHash} from 'node:crypto';
+import {midi,pulses} from './fixtures.mjs';
+
+let browser;
+before(async()=>{browser=await chromium.launch(process.env.CHROME_PATH?
+    {executablePath:process.env.CHROME_PATH}:{channel:'chrome',args:['--mute-audio']});});
+after(async()=>browser?.close());
+const pulse=midi([0,192,3,...Array.from({length:4},()=>[0,144,60,90,10,128,60,0]).flat()],100);
+const hash=b=>createHash('sha256').update(b).digest('hex');
+const input=(page,buffer,name='Impulse.mid')=>page.setInputFiles('#fileInput',{name,mimeType:'audio/midi',buffer});
+const mode=(page,value)=>page.locator('[name=soundMode][value="'+value+'"]').evaluate(el=>el.click());
+const draft=page=>page.evaluate(()=>Object.values(apiReadUploadDraft()));
+async function start(t,file){
+    let path=resolve(file);
+    if(file.endsWith('index.html')){
+        const isolated=mkdtempSync(resolve(tmpdir(),'cbnote-single-'));
+        path=resolve(isolated,'only.html');
+        copyFileSync(file,path);
+        t.after(()=>rmSync(isolated,{recursive:true,force:true}));
+    }
+    const page=await browser.newPage({offline:true,locale:'zh-CN',serviceWorkers:'block'});
+    const errors=[],checks=[],posts=[];
+    page.setDefaultTimeout(7000);
+    page.on('pageerror',e=>errors.push(e.message));
+    t.after(async()=>{await page.context().close();assert.deepEqual(errors,[]);});
+    await page.route(/^https?:/,route=>{
+        const req=route.request(),url=new URL(req.url());
+        if(url.hostname!=='api.c.zero0.asia')return route.abort();
+        const headers={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*'};
+        if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+        function reply(payload){return route.fulfill({headers,json:{ok:true,...payload}});}
+        switch(url.pathname){
+            case '/api/health':return reply({count:0});
+            case '/api/random':return reply({data:[]});
+            case '/api/upload/quota':return reply({data:{}});
+            case '/api/upload/check':
+                checks.push(url.searchParams.get('sha256'));
+                return reply({exists:false});
+            case '/api/upload':
+                posts.push({query:Object.fromEntries(url.searchParams),bytes:req.postDataBuffer()});
+                return reply({id:9876,status:'pending'});
+            default:return route.abort();
+        }
+    });
+    await page.goto(pathToFileURL(path).href+'?lang=zh-CN&notice=false');
+    await page.waitForFunction(()=>apiOnline===true&&!document.body.classList.contains('loading'));
+    return {page,checks,posts};
+}
+async function download(page,studio){
+    if(studio){
+        await page.click('#goalMedia');
+        await page.click('#asCbnd');
+    }else await page.selectOption('#exportTypeSelect','cbnd',{force:true});
+    const [saved]=await Promise.all([page.waitForEvent('download'),page.click('#exportBtn')]);
+    assert.equal(saved.suggestedFilename(),'Impulse.cbnd');
+    return readFileSync(await saved.path());
+}
+for(const studio of [true,false])for(const leaf of ['dev.html','index.html']){
+    const file=(studio?'':'classic/')+leaf;
+    for(const initial of ['similar','multi']){
+        test(file+' INT-01 首次 '+initial+'，切换、回退、下载和模拟投稿',async t=>{
+            const {page,posts,checks}=await start(t,file);
+            await mode(page,initial);
+            await input(page,pulse);
+            await page.waitForFunction(()=>currentFile?.name==='Impulse');
+            await page.evaluate(()=>{
+                window.identity=currentFile;
+                seekToTick(2);
+            });
+            if(studio)await page.click('#publish');
+            await page.fill('#apiUploadName','Draft.v2');
+            await page.selectOption('#apiUploadSourceType','2');
+            await page.selectOption('#apiUploadLicenseType','3');
+            await page.fill('#apiUploadSource','Credit');
+            if(studio)await page.keyboard.press('Escape');
+            async function verify(expected){
+                const count=expected==='similar'?8:4;
+                const state=await page.evaluate(()=>[currentFile===window.identity,
+                    currentNotesMode,document.querySelector('[name=soundMode]:checked').value,
+                    currentNotes.length,previewNotes.length,previewCurrentTick,
+                    parseCBND(apiBuildCBNDBytes().buffer).notes.length,
+                    scores.current.score.notes===currentNotes,previewHarpOnly]);
+                assert.deepEqual(state,[true,expected,expected,count,count,2,count,true,false]);
+                assert.deepEqual(await draft(page),['Draft.v2','2','3','Credit']);
+                const body=await download(page,studio);
+                // f533251 独立页面对相同的四个脉冲产生的 CBND。
+                assert.equal(hash(body).slice(0,12),expected==='similar'?'16565541002c':'731dd4705f66');
+                return body;
+            }
+            await verify(initial);
+            const other=initial==='similar'?'multi':'similar';
+            await page.evaluate(()=>{
+                const original=window.parseMIDI;
+                window.parseMIDI=(...args)=>{
+                    window.parseMIDI=original;
+                    window.failedParse=true;
+                    throw new Error('injected mapping');
+                };
+            });
+            await mode(page,other);
+            assert.equal(await page.evaluate(()=>window.failedParse),true);
+            await verify(initial);
+            await mode(page,other);
+            await verify(other);
+            await mode(page,'multi');
+            const bytes=await verify('multi');
+            if(studio)await page.click('#publish');
+            await page.click('#apiUploadBtn');
+            await page.waitForFunction(()=>document.getElementById('apiUploadStatus').textContent.includes('9876'));
+            assert.deepEqual(checks,[hash(bytes)]);
+            assert.deepEqual(posts,[{query:{name:'Draft.v2.cbnd',sourceType:'2',licenseType:'3',source:'Credit'},bytes}]);
+            if(studio)await page.keyboard.press('Escape');
+            await input(page,pulse,'Fresh.mid');
+            await page.waitForFunction(()=>currentFile.name==='Fresh');
+            assert.deepEqual(await draft(page),['Fresh','','','']);
+            assert.equal(await page.evaluate(()=>currentNotes.length),4);
+        });
+    }
+    if(studio)test(file+' R4-A1 重绘异常恢复复制的指令和按钮，换曲清空',async t=>{
+        const {page}=await start(t,file);
+        await input(page,pulses(4));
+        await page.waitForFunction(()=>currentNotes.length===4);
+        await page.click('#goalCmd');
+        await page.selectOption('#structureFormat','text');
+        await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async s=>{window.copied=s;}}})&&true);
+        await page.click('#cmd-block-0 .copy-btn');
+        await page.waitForSelector('#cmd-block-0.copied .copy-btn.copied');
+        await page.evaluate(()=>{
+            const prepare=studio.prepareView;
+            studio.prepareView=(...args)=>{
+                studio.prepareView=prepare;
+                prepare(...args);
+                window.injected=true;
+                throw new Error('R4-A1');
+            };
+        });
+        await input(page,pulses(9));
+        await page.waitForFunction(()=>window.injected);
+        assert.equal(await page.locator('#cmd-block-0.copied .copy-btn.copied').count(),1);
+        assert.equal(await page.evaluate(()=>window.copied),await page.innerText('#cmd-block-0 pre'));
+        await input(page,pulses(9));
+        await page.waitForFunction(()=>currentNotes.length===9);
+        assert.equal(await page.locator('#cmd-block-0.copied').count(),0);
+    });
+}

@@ -176,8 +176,23 @@ test('离线双页导出文件内容与跨平台指令', async t => {
         const dev=await collect(session,'dev.html');
         const compare = (actual,source) => {
             assert.equal(actual.size,dev.size);
-            for (const [key,bytes] of dev) assert.ok(bytes.equals(actual.get(key)),source+' 字节不同 '+key);
-            t.diagnostic(source+' 与开发页逐字节相同 '+dev.size+' 份');
+            const relabeled=[];
+            for (const [key,bytes] of dev) {
+                let expected=actual.get(key);
+                if(source==='cdf6e77'&&['bedrock/text','java/text','long/text'].includes(key)){
+                    // f28fa5e adds a second instrument mapping. Only this exact English
+                    // header is expected to change. The remaining bytes must still match.
+                    const from='【Mode: Instrument mapping】',to='【Mode: Default mapping】';
+                    const text=expected.toString();
+                    assert.equal(text.split(from).length,2,key);
+                    expected=Buffer.from(text.replace(from,to));
+                    relabeled.push(key);
+                }
+                assert.ok(bytes.equals(expected),source+' 字节不同 '+key);
+            }
+            if(source==='cdf6e77')assert.deepEqual(relabeled,['bedrock/text','java/text','long/text']);
+            t.diagnostic(source+' 与开发页逐字节相同 '+(dev.size-relabeled.length)+' 份'+
+                (relabeled.length?'，另有 3 份文本仅映射名称按 f28fa5e 更新，其他字节一致':''));
         };
         compare(await collect(session,resolve(isolated,'index.html')),'独立 index.html');
         if (process.argv.includes('--compare')) {

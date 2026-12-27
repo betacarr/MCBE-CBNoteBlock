@@ -9,10 +9,10 @@ class ScoreError extends Error{
 }
 
 // 统一导入结果。MIDI 的 tempo 用于对齐，播放仍按游戏的 50 ms/tick。
-function parseScore(arrayBuffer,fileType,{enableSnap=true}={}){
+function parseScore(arrayBuffer,fileType,{enableSnap=true,soundMode='multi'}={}){
     let score;
     switch(fileType){
-        case 'midi': score=parseMIDI(arrayBuffer,enableSnap);break;
+        case 'midi': score=parseMIDI(arrayBuffer,enableSnap,soundMode);break;
         case 'nbs': score=parseNBS(arrayBuffer);break;
         case 'cbnd': score=parseCBND(arrayBuffer);break;
         default: throw new ScoreError('FILE_TYPE','Unknown file type');
@@ -159,7 +159,11 @@ function computeBestTempo(secondsArray){
     return bestTempo;
 }
 // B.5 MIDI 解析并提取音符
-function parseMIDI(arrayBuffer,enableSnap){
+// 上游 f28fa5e 的 MIDI 相似映射表。解析只读显式传入的模式，每个原始起音只参与一次对齐。
+const GM_LAYERS_SIM=[[[0,0]],[[15,0]],[[15,0]],[[15,0],[7,-24]],[[0,0],[15,0]],[[0,0],[15,0]],[[5,12]],[[14,0]],[[7,-24],[0,0]],[[7,-24]],[[7,-24],[0,0]],[[10,0],[7,-24],[0,0],[15,0]],[[10,0]],[[9,-24]],[[7,-24],[10,0]],[[5,12],[0,0],[14,0]],[[6,-12],[12,24]],[[10,0],[6,-12]],[[6,-12]],[[6,-12],[12,24],[1,24]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[5,12],[0,0]],[[5,12],[0,0]],[[0,0],[5,12],[15,0]],[[5,12],[0,0],[15,0]],[[1,24]],[[12,24],[6,-12],[5,12]],[[5,12],[12,24]],[[5,36]],[[1,24]],[[1,24]],[[1,24]],[[1,24]],[[5,12],[1,24]],[[5,12],[1,24]],[[1,24]],[[15,0]],[[6,-12]],[[6,-12]],[[6,-12],[12,24]],[[12,24],[6,-12]],[[6,-12]],[[1,24],[0,0]],[[0,0]],[[3,0]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12],[11,-12]],[[6,-12]],[[3,0]],[[6,-12],[12,24]],[[12,24],[6,-12]],[[12,24],[6,-12]],[[12,24],[6,-12]],[[6,-12],[12,24]],[[6,-12],[12,24]],[[6,-12],[12,24]],[[6,-12],[1,24],[12,24]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[13,0],[6,-12]],[[6,-12],[12,24]],[[6,-12]],[[6,-12]],[[5,12],[6,-12]],[[6,-12]],[[6,-12],[12,24]],[[1,24],[15,0],[12,24],[13,0]],[[7,-24]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[6,-12]],[[8,-24],[6,-12]],[[8,-24],[5,12],[15,0],[6,-12]],[[6,-12]],[[8,-24]],[[5,12],[6,-12],[15,0]],[[15,0],[5,12]],[[6,-12]],[[6,-12]],[[5,12],[15,0],[6,-12]],[[14,0]],[[14,0]],[[14,0]],[[5,12],[14,0]],[[10,0]],[[6,-12],[12,24]],[[6,-12]],[[6,-12],[12,24]],[[8,-24],[7,-24]],[[11,-12]],[[10,0],[15,0]],[[9,-24],[4,0]],[[2,0]],[[2,0]],[[2,0]],[[3,0],[8,-24]],[[4,12],[9,12]],[[6,-12]],[[8,-24],[4,0]],[[6,12]],[[7,24]],[[2,0]],[[3,0],[4,0]],[[3,0],[4,0]]];
+const DRUM_LAYERS_SIM={24:[[3,42]],25:[[3,34]],26:[[4,46]],27:[[3,29]],28:[[3,35]],29:[[4,31]],30:[[4,26]],31:[[4,36]],32:[[4,31],[2,24]],33:[[4,36]],34:[[8,38],[4,35]],35:[[2,23]],36:[[2,26]],37:[[4,25]],38:[[3,31]],39:[[3,34]],40:[[3,30]],41:[[2,19]],42:[[4,33]],43:[[2,20]],44:[[4,33]],45:[[2,23]],46:[[3,30]],47:[[2,24]],48:[[2,26]],49:[[3,25]],50:[[2,27]],51:[[3,20]],52:[[3,16]],53:[[7,18]],54:[[3,23]],55:[[3,17]],56:[[11,4],[4,3]],57:[[3,18]],58:[[4,13]],59:[[3,19]],60:[[11,10]],61:[[11,2]],62:[[4,-11]],63:[[11,-10],[11,2]],64:[[11,-19],[11,-7]],65:[[11,-6],[11,2]],66:[[11,-16],[11,-7]],67:[[9,-1],[9,-7]],68:[[9,-9],[9,-13]],69:[[4,20]],70:[[4,16]],71:[[6,17],[6,5]],72:[[6,15],[6,3]],73:[[4,0]],74:[[4,0]],75:[[9,-2]],76:[[9,-15],[4,-12]],77:[[9,-22],[4,-18]],78:[[12,-2]],79:[[12,-12]],80:[[7,-7]],81:[[8,-8]],82:[[4,8]],83:[[7,-8],[4,-11]],84:[[8,-13]],85:[[9,-16]],86:[[2,-20]],87:[[2,-26]],88:[[3,-24]]};
+const SIM_LAYER_GAINS=[1,0.5,0.35,0.25];
+function parseMIDI(arrayBuffer,enableSnap,soundMode='multi'){
     var parsed=midiParser.parse(arrayBuffer);
     var timeDivision=parsed.timeDivision;
     var tempoEvents=parsed.tempoEvents;
@@ -179,6 +183,20 @@ function parseMIDI(arrayBuffer,enableSnap){
         var noteOn=activeNotes.get(key);
         if(!noteOn)return;
         var startSec=tickToSec(noteOn.tick);
+        if(soundMode==='similar'){
+            const drum=noteOn.channel===9;
+            const mapped=drum?DRUM_LAYERS_SIM[noteOn.noteNumber]:GM_LAYERS_SIM[noteOn.instrument];
+            const layers=mapped?.length?mapped:[[drum?4:0,0]];
+            layers.forEach(([instrument,offset],index)=>{
+                const layerGain=SIM_LAYER_GAINS[Math.min(index,SIM_LAYER_GAINS.length-1)];
+                const velocity=Math.max(1,Math.min(127,Math.round(noteOn.velocity*layerGain)));
+                allNotes.push({tick:0,key:noteOn.noteNumber-12+offset,velocity,instrument,
+                    channel:noteOn.channel,sec:startSec,layerGain});
+            });
+            noteStartSeconds.push(startSec);
+            activeNotes.delete(key);
+            return;
+        }
         var instrument;
         if(noteOn.channel===9)instrument=DRUM_TO_MINECRAFT[noteOn.noteNumber]||4;
         else instrument=GM_TO_MINECRAFT[noteOn.instrument]||0;
@@ -449,7 +467,9 @@ function groupNotesByInstrumentAndPitch(notes){
     for(const note of notes){
         const key=`${note.instrument}_${note.key}`;
         if(!map.has(key))map.set(key,{instrument:note.instrument,key:note.key,entries:[]});
-        map.get(key).entries.push({tick:note.tick,velocity:note.velocity||100});
+        const entry={tick:note.tick,velocity:note.velocity||100};
+        if(note.layerGain!==undefined)entry.layerGain=note.layerGain;
+        map.get(key).entries.push(entry);
     }
     const result=[];
     for(const data of map.values()){
@@ -462,7 +482,20 @@ function groupNotesByInstrumentAndPitch(notes){
     return result.sort((a,b)=>a.instrument-b.instrument||a.key-b.key);
 }
 function splitGroupByVelocity(group,enableVelocity){
-    if(!enableVelocity)return[{instrument:group.instrument,key:group.key,ticks:group.ticks,volumeScale:1.0}];
+    if(!enableVelocity){
+        if(!group.entries?.some(e=>e.layerGain!==undefined&&e.layerGain!==1)){
+            return [{instrument:group.instrument,key:group.key,ticks:group.ticks,volumeScale:1}];
+        }
+        const byGain=new Map();
+        for(const e of group.entries){
+            const gain=Math.max(0,Math.min(1,Math.round((e.layerGain??1)*1000)/1000));
+            if(!byGain.has(gain))byGain.set(gain,new Set());
+            byGain.get(gain).add(e.tick);
+        }
+        return Array.from(byGain,([volumeScale,ticks])=>({
+            instrument:group.instrument,key:group.key,ticks:[...ticks].sort((a,b)=>a-b),volumeScale
+        }));
+    }
     const buckets=new Map();
     for(const e of group.entries){
         const v=Math.max(1,Math.min(127,e.velocity||100)),bucket=Math.max(1,Math.min(8,Math.round(v/16)));
@@ -649,7 +682,8 @@ function prepareNotes(notes,{platform='bedrock',octaveShift=0}={},previous){
     const previewNotes=java?notes.map(n=>({
         tick:n.tick,instrument:n.instrument,
         key:foldKeyIntoRange(n.key+octaveShift*12,JAVA_KEY_MIN,JAVA_KEY_MAX),
-        velocity:n.velocity,panning:n.panning,pitch:n.pitch
+        velocity:n.velocity,panning:n.panning,pitch:n.pitch,
+        ...(n.layerGain===undefined?{}:{layerGain:n.layerGain})
     })):notes;
     return {
         sourceNotes:notes,platform,octaveShift,previewNotes,effectiveOctaveShift:java?0:octaveShift,
@@ -1559,6 +1593,18 @@ function createScoreSession(){
         const identity=realign?confirmed.file:Object.freeze({...file});
         return Object.freeze({load,buffer,type,file:identity,score,snap,options:settings,compiled});
     }
+    // 只有源 MIDI 的分层策略或对齐发生变化时才重读原字节。切平台不能重复折叠音高。
+    function reconfigure(options,snap=confirmed?.snap){
+        if(!confirmed)return null;
+        const {type,buffer,score,compiled,options:old}=confirmed;
+        const remap=(old.soundMode==='similar')!==(options.soundMode==='similar');
+        if(type==='midi'&&(remap||snap!==confirmed.snap)){
+            return prepare({load:active,buffer,type,snap,options,realign:true});
+        }
+        const settings={...options,loop:score.loop};
+        return Object.freeze({...confirmed,load:active,options:settings,
+            compiled:compileScore(score.notes,settings,compiled.prepared)});
+    }
     function commit(candidate,render,rollback){
         if(!candidate||candidate.load!==active)return false;
         if(staged)throw new Error('Nested score commit');
@@ -1578,7 +1624,7 @@ function createScoreSession(){
         }
     }
     return Object.freeze({
-        begin,prepare,commit,
+        begin,prepare,reconfigure,commit,
         get active(){return active;},
         get current(){return confirmed;},
         get view(){return staged||confirmed;}

@@ -535,7 +535,8 @@
             <div class="mode-control">
                 <label data-i18n="2225">音色模式: </label>
                 <span class="seg">
-                    <label><input type="radio" name="soundMode" value="multi" checked> <span data-i18n="fc91">乐器映射</span></label>
+                    <label><input type="radio" name="soundMode" value="multi" checked> <span data-i18n="3a2e">默认映射</span></label>
+                    <label><input type="radio" name="soundMode" value="similar"> <span data-i18n="4446">相似映射</span></label>
                     <label><input type="radio" name="soundMode" value="harp"> Harp Only</label>
                     <label><input type="radio" name="soundMode" value="custom"> <span data-i18n="99eb">自定义音色</span></label>
                 </span>
@@ -1676,7 +1677,7 @@ function applyCompiledCommands(result,newSong){
         chainCmds.some((c,i)=>c.cmd!==lastChainCmds[i].cmd);
     const restoreHighlight=!newSong&&(isPlaying||window._lastHighlighted);
     previewNotes=prepared.previewNotes;
-    previewHarpOnly=options.soundMode!=='multi';
+    previewHarpOnly=options.soundMode==='harp'||options.soundMode==='custom';
     cachedOctaveShift=prepared.effectiveOctaveShift;
     lastChainCmds=chainCmds;
     if(notesChanged){
@@ -1700,23 +1701,6 @@ function applyCompiledCommands(result,newSong){
 let previewNotesByTick=new Map();
 let chainCmdByTick=new Map();
 // I.2 本地、曲库和重新对齐共用导入流程，文案仅在页面层生成。
-function scoreErrorText(error){
-    const message=error?.message||String(error);
-    switch(error?.code){
-        case 'CBND_EOF':return t("d5f6");
-        case 'CBND_START':return t("4027");
-        case 'FILE_TYPE':return t("119c");
-        case 'SCORE_EMPTY':return t("08f4");
-        case 'INVALID_SCORE':
-        case 'MIDI_INVALID':return t("46d5");
-        case 'NBS_PARSE':return t("ec58")+message;
-        case 'NBS_EMPTY':return t("653a");
-        case 'WAV_NO_SAMPLES':return t("4078");
-        case 'WAV_EMPTY':return t("0b94");
-        case 'WAV_TOO_LONG':return t("1348");
-        default:return message;
-    }
-}
 function displaySongName(fileType,songName){
     if(fileType==='midi')return t("d89f");
     if(fileType==='cbnd')return t("7e63");
@@ -1844,13 +1828,20 @@ function updateRenderAndRestoreState(){
         return renderScore(currentNotes,previewSongLength,currentSongName,previewTimePerTick,options);
     }
     const {options:previous,prepared}=lastCompilation;
-    const result=compileScore(currentNotes,options,prepared);
-    lastCompilation={...lastCompilation,options,prepared:result.prepared,alternate:null};
-    applyCompiledCommands(result,false);
-    updateBlockLayoutHint();
-    const soundChanged=options.soundMode!==previous.soundMode;
-    if(result.prepared!==prepared||soundChanged)wavProgressReset();
-    if(options.octaveShift!==previous.octaveShift||soundChanged)updateRedstoneInfo();
+    return updateScoreOptions(options,({score,compiled,options},reparsed)=>{
+        if(reparsed){
+            redstoneCache=null;
+            importCopiedSet=new Set();
+            renderScore(score.notes,score.songLength,currentSongName,score.timePerTick,options,compiled);
+        }else{
+            lastCompilation={...lastCompilation,options,prepared:compiled.prepared,alternate:null};
+            applyCompiledCommands(compiled,false);
+        }
+        updateBlockLayoutHint();
+        const soundChanged=options.soundMode!==previous.soundMode;
+        if(compiled.prepared!==prepared||soundChanged)wavProgressReset();
+        if(options.octaveShift!==previous.octaveShift||soundChanged)updateRedstoneInfo();
+    },snapshotClassicView);
 }
 // J 事件绑定
 // J.1 文件选择
@@ -2588,7 +2579,7 @@ function normalizeShareParams(v,base){
     const next={};
     if(Number.isFinite(v.oct))next.oct=Math.max(-4,Math.min(4,Math.round(v.oct)));
     if(v.plat==='java'||v.plat==='bedrock')next.plat=v.plat;
-    if(['multi','harp','custom'].includes(v.mode))next.mode=v.mode;
+    if(['multi','similar','harp','custom'].includes(v.mode))next.mode=v.mode;
     if(typeof v.custom==='string'&&v.custom&&v.mode==='custom')next.custom=sanitizeCustomSound(v.custom);
     for(const key of ['vel','snap']){
         if([0,1,'0','1'].includes(v[key]))next[key]=Number(v[key]);
@@ -3878,14 +3869,14 @@ function getExportData(targetPlatform){
 function buildCurrentCBNDBytes(){return scoreCBND();}
 function doExportText(){
     const platform=document.querySelector('input[name="targetPlatform"]:checked').value;
-    const harpOnly=document.querySelector('input[name="soundMode"]:checked').value==='harp';
+    const exportModeLabel=soundModeLabel(document.querySelector('input[name="soundMode"]:checked').value);
     const {name:sbName,chainCmds}=getExportData(platform);
     if(!chainCmds.length){showToast(t("f295"),'warn');return;}
     let content;
     if(platform==='java'){
-        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
+        content=t("de4b",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
     }else{
-        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:(harpOnly?'Harp Only':t("fc91")),sb:sbName});
+        content=t("57ce",{time:new Date().toLocaleString(I18N_LOCALE[LANG]),mode:exportModeLabel,sb:sbName});
     }
     for(let i=0;i<chainCmds.length;i++){
         const c=chainCmds[i];

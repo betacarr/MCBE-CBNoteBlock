@@ -76,3 +76,40 @@ test('坏 MIDI、非同步视图与过期提交不改写原曲谱',()=>{
     assert.throws(()=>session.commit(b,()=>session.begin()),{code:'STALE_SCORE'});
     assert.equal(session.current,old);
 });
+
+test('INT-01 同一 MIDI 反复切换映射时只读取原始字节，分层力度和两版命令保持一致',()=>{
+    const session=core.createScoreSession();
+    const buffer=bufferOf(midi([0,192,11,0,144,60,100,1,128,60,0]));
+    const a=local(session,buffer,'Input',{options:{soundMode:'similar',platform:'java'}});
+    session.commit(a,()=>{});
+    assert.deepEqual(a.score.notes.map(n=>n.layerGain),[1,0.5,0.35,0.25]);
+    assert.deepEqual(a.score.notes.map(n=>n.velocity),[100,50,35,25]);
+    assert.deepEqual(a.compiled.prepared.previewNotes.map(n=>n.layerGain),[1,0.5,0.35,0.25]);
+    for(const platform of ['bedrock','java']){
+        const similar=session.reconfigure({soundMode:'similar',platform});
+        assert.equal(similar.score,a.score);
+        assert.equal(similar.compiled.chainCmds.length,4);
+        const normal=session.reconfigure({soundMode:'multi',platform});
+        assert.equal(normal.file,a.file);
+        assert.equal(normal.score.notes.length,1);
+        assert.throws(()=>session.commit(normal,()=>{throw Error('view');}),/view/);
+        assert.equal(session.current,a);
+    }
+    const next=session.reconfigure({soundMode:'multi',platform:'java'});
+    session.commit(next,()=>{});
+    const again=session.reconfigure({soundMode:'similar',platform:'java'});
+    assert.equal(again.file,a.file);
+    assert.equal(again.buffer,buffer);
+    assert.deepEqual(again.compiled.chainCmds,a.compiled.chainCmds);
+    assert.deepEqual(again.score,a.score);
+});
+
+test('INT-01 切换 MIDI 映射不会把 CBND 数据当 MIDI 解析',()=>{
+    const buffer=bufferOf(core.exportToCBND([{instrumentName:'bass',key:45,ticks:[0,15]}],20));
+    const session=core.createScoreSession();
+    const a=local(session,buffer,'local',{type:'cbnd',options:{soundMode:'multi'}});
+    session.commit(a,()=>{});
+    const b=session.reconfigure({soundMode:'similar'});
+    assert.equal(b.score,a.score);
+    assert.deepEqual(b.compiled.chainCmds,a.compiled.chainCmds);
+});
