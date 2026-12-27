@@ -2338,12 +2338,18 @@ function updateRenderAndRestoreState(){
 }
 // J 事件绑定
 // J.1 文件选择
+function musicFileType(name){
+    const lower=name.toLowerCase();
+    if(lower.endsWith('.mid')||lower.endsWith('.midi'))return 'midi';
+    if(lower.endsWith('.nbs'))return 'nbs';
+    if(lower.endsWith('.cbnd'))return 'cbnd';
+    return null;
+}
 document.getElementById('fileInput').addEventListener('change',(e)=>{
     const file=e.target.files[0];
     if(!file)return;
-    const fileName=file.name.toLowerCase();
     const load=beginFileLoad();
-    const fileType=fileName.endsWith('.nbs')?'nbs':(fileName.endsWith('.mid')||fileName.endsWith('.midi')?'midi':fileName.endsWith('.cbnd')?'cbnd':null);
+    const fileType=musicFileType(file.name);
     if(!fileType){showToast(t("ad78"),'error');return;}
     if(!currentNotes.length)document.getElementById('stats').textContent=t("6ba1");
     const reader=new FileReader();
@@ -6658,6 +6664,13 @@ function apiReadUploadDraft(){
         source:document.getElementById('apiUploadSource').value
     };
 }
+function apiUploadTitle(value){
+    const title=value.trim();
+    const original=originalFileName.trim();
+    // 导入时已经去掉一次后缀。手动输入文件名时只处理受支持的音乐格式。
+    if(!title)return original||currentSongName.trim()||'upload';
+    return title!==original&&musicFileType(title)?stripFileExt(title):title;
+}
 async function apiUploadCurrentSong(){
     const btn=document.getElementById('apiUploadBtn');
     if(btn.disabled||currentFileOrigin!=='local'||!currentNotes.length)return;
@@ -6673,8 +6686,7 @@ async function apiUploadCurrentSong(){
     try{
         setStatus(t("6b7b"));
         // 等待配额规则和查重期间仍可编辑，提交只使用点击时的内容。
-        const rawName=draft.name.trim()||originalFileName.trim()||currentSongName.trim()||'upload';
-        const name=stripFileExt(rawName)||'upload';
+        const name=apiUploadTitle(draft.name);
         let bytes;
         try{
             bytes=apiBuildCBNDBytes();

@@ -100,6 +100,8 @@ async function simulateDuplicate(bytes) {
 
 `CBNoteLibrary.validateRights(fields, rules)` 也可用于表单即时校验。客户端为一次提交固定字节副本，限制 512 KiB。同一实例不并行投稿。明确的重复结果、重复错误码和取消均阻止 POST。沿用上游策略，摘要或预检服务不可用时仍可能提交一次，服务端必须检查文件、查重和执行配额。POST 不自动重试，超时后服务端可能已经收件。
 
+`submit()` 接收标题，自行追加一次 `.cbnd`。原版页面的 `apiUploadTitle()` 直接复用导入时的默认标题，空标题优先回退到同一名称。比如 `A.mix.mid` 的默认标题为 `A.mix`，下载名和 POST 参数均为 `A.mix.cbnd`。手动改名时仅去掉末尾一个 `.mid`、`.midi`、`.nbs` 或 `.cbnd`，忽略大小写，保留 `.mix`、`.live` 等标题内容。
+
 预检沿用 `exists:true` 和嵌套错误码，额外兼容顶层 `code` 与字符串 `error`。这些额外格式仅通过[本地模拟验证](library-api.md#当前客户端的预检分支)。Studio 接入可按以下结果处理。
 
 | 情况 | 客户端结果与界面处理 |

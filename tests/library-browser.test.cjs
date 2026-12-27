@@ -566,6 +566,44 @@ for (const file of ['dev.html', 'index.html']) {
         assert.deepEqual(await readDraft(page), draft);
     });
 
+    for (const [group, cases] of [
+        ['默认投稿名和下载名一致，空标题回退保留点号', [
+            ['A.mix.mid', 'A.mix', null, 'A.mix.cbnd'],
+            ['A.mid', 'A', null, 'A.cbnd'],
+            ['A.v2.mix.MIDI', 'A.v2.mix', '  ', 'A.v2.mix.cbnd'],
+            ['A.mid.mid', 'A.mid', null, 'A.mid.cbnd'],
+            ['前奏.nbs.mid', '前奏.nbs', null, '前奏.nbs.cbnd'],
+            ['回读.mix.cbnd', '回读.mix', null, '回读.mix.cbnd']
+        ]],
+        ['手填标题只去掉实际音乐文件后缀', [
+            ['B.mid', 'B', '自定义名称', '自定义名称.cbnd'],
+            ['C.mid', 'C', '  新版.live  ', '新版.live.cbnd'],
+            ['D.mid', 'D', '新名.v2.CBND', '新名.v2.cbnd'],
+            ['E.mid', 'E', '片段.mix.mid', '片段.mix.cbnd'],
+            ['F.mid', 'F', '改名.MIDI', '改名.cbnd'],
+            ['G.mid', 'G', '修改.nbs', '修改.cbnd']
+        ]]
+    ]) {
+        test(file + ' R3-C2 ' + group, async t => {
+            const { page, calls } = await open(t, file);
+            for (const [index, [input, title, edited, expected]] of cases.entries()) {
+                await importFile(page, input, input.endsWith('.cbnd') ? cbnd() : midi());
+                assert.equal(await page.inputValue('#apiUploadName'), title);
+                const output = await download(page, 'cbnd');
+                assert.equal(output.name, title + '.cbnd');
+                if (edited !== null) await page.fill('#apiUploadName', edited);
+                await page.selectOption('#apiUploadSourceType', '1');
+                await page.selectOption('#apiUploadLicenseType', '2');
+                await page.click('#apiUploadBtn');
+                await page.waitForSelector('#apiUploadBtn:enabled');
+                const posted = calls.filter(c => c.method === 'POST');
+                assert.equal(posted.length, index + 1);
+                assert.deepEqual(posted.at(-1).bytes, output.buffer);
+                assert.equal(posted.at(-1).query.get('name'), expected);
+            }
+        });
+    }
+
     test(file + ' 同曲投稿期间编辑下一份草稿，已发出的 POST 成功后不能清空编辑', async t => {
         const pending = gate();
         const { page, calls } = await open(t, file, async call => {
