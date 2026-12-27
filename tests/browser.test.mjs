@@ -337,8 +337,12 @@ for (const file of ['dev.html','index.html']) {
         assert.equal(local.snap,false);
         await page.evaluate(() => loadAndParseBuffer(currentFileArrayBuffer,'nbs','pulse.nbs','online',false));
         assert.deepEqual(await state(),local);
+        await page.setInputFiles('#fileInput',{name:'pulse.cbnd',mimeType:'application/octet-stream',buffer:cbnd});
+        await page.waitForFunction(()=>currentFileType==='cbnd');
+        const localCBND=await state();
         await page.evaluate(data => loadAndParseBuffer(Uint8Array.from(data).buffer,'cbnd','pulse.cbnd','online',false),[...cbnd]);
         const imported = await state();
+        assert.deepEqual(imported,localCBND);
         assert.deepEqual(imported.commands,local.commands);
         assert.equal(imported.ms,50);
         assert.equal(imported.title,'CBND import');
@@ -383,6 +387,17 @@ for (const file of ['dev.html','index.html']) {
             assert.equal(result.cycle,'scoreboard players add @a a-1 1');
             assert.deepEqual(result.current,await page.locator('#chainList pre').allTextContents());
             assert.ok(result.target.every(cmd => cmd.includes('a-1')));
+            // 独立检查原版七参数入口。它保留页面职责，输出与显式编译一致。
+            const legacyView=await page.evaluate(()=>{
+                const options=readCommandOptions();
+                const ok=renderResults(currentNotes,previewSongLength,currentSongName,options.octaveShift,
+                    options.soundMode!=='multi',previewTimePerTick,options.customSoundKey);
+                resetCalls();
+                updateRenderAndRestoreState();
+                return {ok,body:lastChainCmds.map(c=>c.cmd),rebuilds:calls.commands,
+                    reused:getExportData(options.platform).chainCmds===lastChainCmds};
+            });
+            assert.deepEqual(legacyView,{ok:true,body:result.current,rebuilds:0,reused:true});
             return result;
         };
         const custom = await compare('bedrock');
