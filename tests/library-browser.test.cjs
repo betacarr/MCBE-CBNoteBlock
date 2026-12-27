@@ -111,9 +111,49 @@ async function open(t, file, handler = () => undefined, query = 'notice=false') 
     return { page, calls };
 }
 
+async function selectFile(page, name, buffer) {
+    await page.setInputFiles('#fileInput', { name, mimeType: 'application/octet-stream', buffer });
+}
+async function selectedFile(page) {
+    return page.locator('#fileInput').evaluate(async input => {
+        const file = input.files[0];
+        return file ? { name: file.name, bytes: [...new Uint8Array(await file.arrayBuffer())] } : null;
+    });
+}
+async function expectImportFailure(page, name, buffer, reason) {
+    await page.evaluate(() => { observed.lastError = document.querySelector('.toast.t-error:last-child'); });
+    await selectFile(page, name, buffer);
+    await page.waitForFunction(text => {
+        const error = document.querySelector('.toast.t-error:last-child');
+        return error && error !== observed.lastError && error.textContent.includes(text);
+    }, reason);
+}
+
+// 替身只控制指定文件的读盘结果，其他读取和解析使用浏览器原有实现。
+async function controlReads(page) {
+    await page.evaluate(() => {
+        const read = FileReader.prototype.readAsArrayBuffer;
+        FileReader.prototype.readAsArrayBuffer = function(file) {
+            if (file.name === '读盘失败.mid' || file.name === '读取中止.mid') {
+                const type = file.name === '读盘失败.mid' ? 'error' : 'abort';
+                queueMicrotask(() => this.dispatchEvent(new ProgressEvent(type)));
+            } else if (file.name === '同步失败.mid') {
+                throw new DOMException('unreadable', 'NotReadableError');
+            } else if (file.name.startsWith('迟到')) {
+                observed.releaseRead = async () => {
+                    if (file.name === '迟到错误.mid') this.dispatchEvent(new ProgressEvent('error'));
+                    else this.onload({ target: { result: await file.arrayBuffer() } });
+                };
+            } else {
+                return read.call(this, file);
+            }
+        };
+    });
+}
+
 async function importFile(page, name = '本地脉冲.mid', buffer = midi()) {
     const previous = await page.evaluate(() => observed.loads.length);
-    await page.setInputFiles('#fileInput', { name, mimeType: 'application/octet-stream', buffer });
+    await selectFile(page, name, buffer);
     await page.waitForFunction(n => observed.loads.length === n + 1, previous);
     await page.waitForSelector('#stats .success');
     assert.equal(await page.evaluate(() => observed.loads.at(-1).origin), 'local');
@@ -255,8 +295,7 @@ for (const file of ['dev.html', 'index.html']) {
                 name: '损坏.mid', mimeType: 'audio/midi', buffer: Buffer.from('invalid')
             });
             await page.waitForFunction(n => document.querySelectorAll('.toast.t-error').length > n, count);
-            // 浏览器会更新原生文件选择框，已确认的曲谱身份应保持不变。
-            assert.deepEqual({ ...await snapshot(page), file: before.file }, before);
+            assert.deepEqual(await snapshot(page), before);
         }
         await importFile(page, '有效.mid');
         const draft = ['自定义投稿名', '2', '3', '本地测试'];
@@ -278,6 +317,111 @@ for (const file of ['dev.html', 'index.html']) {
         await page.click('#shareBtn');
         assert.equal(await page.evaluate(() => observed.copied), 'https://c.zero0.asia/?shareid=42');
         assert.deepEqual(await download(page, 'cbnd'), online);
+    });
+
+    test(file + ' R3-C3 首次导入失败清空选择器，允许重选同名修正文件', async t => {
+        const { page } = await open(t, file);
+        await expectImportFailure(page, 'B.mid', Buffer.from('bad'), '解析失败');
+        assert.equal(await selectedFile(page), null);
+        assert.equal(await page.inputValue('#fileInput'), '');
+        assert.equal((await snapshot(page)).loads, 0);
+        await importFile(page, 'B.mid', midi(65));
+        assert.deepEqual(await selectedFile(page), { name: 'B.mid', bytes: [...midi(65)] });
+        assert.equal((await download(page, 'cbnd')).name, 'B.cbnd');
+    });
+
+    test(file + ' R3-C3 解析失败、空谱、格式不支持和读盘失败时恢复 A 的原生文件与草稿', async t => {
+        const { page, calls } = await open(t, file);
+        await controlReads(page);
+        await importFile(page, 'A.mid');
+        const draft = ['保留草稿', '2', '3', '本地测试'];
+        await fillDraft(page, draft);
+        const before = await snapshot(page);
+        const local = await download(page, 'cbnd');
+        assert.equal(local.name, 'A.cbnd');
+        // 只有轨道结束事件的有效 MIDI。
+        const empty = Buffer.concat([midi().subarray(0, 18), Buffer.from([0, 0, 0, 4, 0, 255, 47, 0])]);
+        for (const [name, buffer, reason] of [
+            ['B.mid', Buffer.from('invalid'), '解析失败'],
+            ['A.mid', Buffer.from('same name, bad content'), '解析失败'],
+            ['空.mid', empty, '未提取到任何音符'],
+            ['错误.txt', midi(63), '请选择'],
+            ['读盘失败.mid', midi(64), '文件读取失败'],
+            ['读取中止.mid', midi(64), '文件读取失败'],
+            ['同步失败.mid', midi(65), '文件读取失败']
+        ]) {
+            await expectImportFailure(page, name, buffer, reason);
+            assert.deepEqual(await snapshot(page), before);
+            assert.deepEqual(await selectedFile(page), { name: 'A.mid', bytes: [...midi()] });
+            assert.deepEqual(await readDraft(page), draft);
+        }
+        assert.deepEqual(await download(page, 'cbnd'), local);
+        await page.click('#apiUploadBtn');
+        await waitText(page, '#apiUploadStatus', '待审核编号 123');
+        assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.bytes), [local.buffer]);
+        await importFile(page, 'B.mid', midi(65));
+        assert.equal((await download(page, 'cbnd')).name, 'B.cbnd');
+    });
+
+    test(file + ' R3-C3 浏览器禁止回填时清空错误选择并显示有效文件，成功换曲后移除提示', async t => {
+        const { page } = await open(t, file);
+        await importFile(page, 'A.mix.mid');
+        await page.evaluate(() => {
+            const input = document.querySelector('#fileInput');
+            const { get, set } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
+            Object.defineProperty(input, 'files', {
+                get,
+                set(files) {
+                    if (files[0]?.name === 'A.mix.mid') throw new DOMException('blocked', 'SecurityError');
+                    set.call(this, files);
+                }
+            });
+        });
+        await expectImportFailure(page, 'B.mid', Buffer.from('bad'), '解析失败');
+        assert.equal(await selectedFile(page), null);
+        assert.equal(await page.inputValue('#fileInput'), '');
+        assert.equal(await page.innerText('#fileInputHint'), '文件: A.mix.mid');
+        await changeLanguage(page, 'en');
+        assert.equal(await page.innerText('#fileInputHint'), 'File: A.mix.mid');
+        assert.equal((await download(page, 'cbnd')).name, 'A.mix.cbnd');
+        await importFile(page, 'B.mid');
+        assert.equal(await page.locator('#fileInputHint').count(), 0);
+        assert.equal((await selectedFile(page)).name, 'B.mid');
+    });
+
+    test(file + ' R3-C3 快速改选后迟到的读取成功、解析失败和读盘错误都不能回滚新文件', async t => {
+        const { page } = await open(t, file);
+        await controlReads(page);
+        await importFile(page, 'A.mid');
+        for (const [index, name] of ['迟到成功.mid', '迟到损坏.mid', '迟到错误.mid'].entries()) {
+            await selectFile(page, name, index === 1 ? Buffer.from('bad') : midi(54));
+            const current = 'C' + index + '.mid', bytes = midi(61 + index);
+            await importFile(page, current, bytes);
+            const draft = ['新草稿' + index, '4', '7', '新来源'];
+            await fillDraft(page, draft);
+            const before = await snapshot(page);
+            await page.evaluate(() => observed.releaseRead());
+            assert.deepEqual(await snapshot(page), before);
+            assert.deepEqual(await selectedFile(page), { name: current, bytes: [...bytes] });
+            assert.deepEqual(await readDraft(page), draft);
+            assert.equal(await page.locator('.toast.t-error').count(), 0);
+        }
+        assert.equal((await download(page, 'cbnd')).name, 'C2.cbnd');
+    });
+
+    test(file + ' R3-C3 本地读取期间改选在线曲目且下载失败，控件与当前曲谱都留在 A', async t => {
+        const { page } = await open(t, file, call => {
+            if (call.path === '/api/download/42') return 'offline';
+        });
+        await controlReads(page);
+        await importFile(page, 'A.mid');
+        const before = await snapshot(page);
+        await selectFile(page, '迟到成功.mid', midi(52));
+        await page.click('#latestSongs .playlist-item');
+        await page.waitForSelector('.toast.t-error');
+        await page.evaluate(() => observed.releaseRead());
+        assert.deepEqual(await snapshot(page), before);
+        assert.deepEqual(await selectedFile(page), { name: 'A.mid', bytes: [...midi()] });
     });
 
     test(file + ' 旧下载晚于本地导入完成时，不能切回在线曲谱或自动播放', async t => {
@@ -839,6 +983,9 @@ test('开发页不带客户端文件仍可本地运行', async t => {
     assert.ok(await page.isDisabled('#openPlaylistBtn'));
     assert.ok(await page.isVisible('#apiStatus'));
     await importFile(page);
+    const local = await snapshot(page);
+    await expectImportFailure(page, 'B.mid', Buffer.from('bad'), '解析失败');
+    assert.deepEqual(await snapshot(page), local);
     await play(page);
     await download(page, 'cbnd');
     assert.deepEqual(calls, []);
