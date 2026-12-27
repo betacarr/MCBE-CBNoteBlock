@@ -1,0 +1,166 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { baseline, startBrowser, upload, rename, probe } from './browser.mjs';
+import { manual, pulses } from './fixtures.mjs';
+
+let browser;
+before(async () => { browser = await startBrowser(); });
+after(async () => { await browser?.close(); });
+
+for (const file of ['dev.html','index.html']) {
+    function check(name, fn) {
+        test(file + ' · ' + name, async t => {
+            const page = await browser.page(file);
+            t.after(() => page.close());
+            await probe(page,file);
+            await fn(page,t);
+            assert.deepEqual(page.errors,[]);
+        });
+    }
+
+    check('语言与主题保留手动输入、已复制按钮及播放位置', async (page,t) => {
+        await page.check('#enableVelocity');
+        await upload(page,manual);
+        assert.equal(await page.locator('#chainList pre').count(),4);
+        await page.click('#cmd-block-0 button');
+        await page.click('#importToGameBtn');
+        await page.click('#importCanvas');
+        await page.click('#importCanvas');
+        await page.click('#importCloseBtn');
+        await page.click('#progressBar',{position:{x:30,y:2}});
+        const state = () => page.evaluate(() => {
+            const {index,copied,tick} = readState();
+            return { index,copied,tick,button:!!document.querySelector('#cmd-block-0.copied button.copied') };
+        });
+        const initial = await state();
+        assert.equal(initial.index,2);
+        assert.deepEqual(initial.copied,[0,1]);
+        assert.ok(initial.button && initial.tick > 0);
+        const body = await page.locator('#chainList pre').allTextContents();
+        await page.selectOption('#themeSelect','light');
+        assert.deepEqual(await state(),initial);
+        await page.evaluate(() => resetCalls());
+        await page.selectOption('#langSelect','zh-CN');
+        await page.click('#importToGameBtn');
+        const updated = await state();
+        t.diagnostic(JSON.stringify({initial,updated}));
+        assert.deepEqual(await page.locator('#chainList pre').allTextContents(),body);
+        assert.deepEqual(updated, baseline ? {index:0,copied:[],tick:initial.tick,button:false} : initial);
+        if (!baseline) {
+            assert.equal((await page.locator('#cmd-block-0 button').innerText()).trim(),'已复制');
+            assert.equal(await page.evaluate(() => calls.commands),0);
+        }
+    });
+
+    check('Java 改名重新分段，标题、时间、正文、复制与高亮同步', async (page,t) => {
+        const long = 'abcdefghijklmnop', shorter = long.slice(0,-1);
+        await page.check('[name=targetPlatform][value=java]');
+        await rename(page,long);
+        await upload(page,pulses(800));
+        const state = () => page.evaluate(() => {
+            const {cmds,byTick} = readState();
+            const blocks = [...document.querySelectorAll('#chainList .cmd-block')];
+            return {
+                counts:cmds.map(c => c.tickCount),
+                titles:blocks.map(b => +b.querySelector('.cmd-header').textContent.match(/(\d+) times/)[1]),
+                time:blocks.map((b,i) => b.lastElementChild.textContent === 'Time points: ' +
+                    cmds[i].ticks.slice(0,20).join(', ') + ' ... total ' + cmds[i].tickCount),
+                bodies:blocks.every((b,i) => b.querySelector('pre').textContent === cmds[i].cmd),
+                boundary:byTick.get(1390)
+            };
+        });
+        await page.evaluate(() => {
+            jump(1390);
+            document.getElementById('playBtn').click();
+            document.getElementById('playBtn').click();
+        });
+        const playing = () => page.locator('#chainList .playing').getAttribute('id');
+        assert.equal(await playing(),'cmd-block-1');
+        const initial = await state();
+        await page.evaluate(() => resetCalls());
+        await rename(page,shorter);
+        const updated = await state();
+        const counts = await page.evaluate(() => calls);
+        t.diagnostic(JSON.stringify({initial,updated,counts}));
+        assert.deepEqual(initial,{counts:[695,105],titles:[695,105],time:[true,true],bodies:true,boundary:[1]});
+        assert.deepEqual(updated,{counts:[710,90],titles:baseline ? [695,105] : [710,90],
+            time:baseline ? [false,false] : [true,true],bodies:true,boundary:[0]});
+        assert.equal(await playing(),baseline ? 'cmd-block-1' : 'cmd-block-0');
+        assert.equal(counts.commands,1);
+        if (!baseline) {
+            assert.equal(counts.indexes,0);
+            assert.equal(counts.waterfall,0);
+            assert.equal(counts.layout,0);
+        }
+        for (const selector of ['#chatAddObj','#chatSetZero','#pulseReset','#cycleCmd pre','#cmd-block-0 pre','#cmd-block-1 pre']) {
+            const value = await page.textContent(selector);
+            assert.ok(value.includes(shorter) && !value.includes(long),selector);
+        }
+        await page.click('#cmd-block-1 button');
+        assert.equal(await page.evaluate(() => copiedText),await page.textContent('#cmd-block-1 pre'));
+    });
+
+    check('CBND 下载与投稿前编码保留缓存音高', async (page,t) => {
+        await upload(page,pulses(1,0));
+        const keys = () => page.evaluate(() => {
+            const {notes,preview,cmds} = readState();
+            return [notes[0].key,preview[0].key,cmds[0].key];
+        });
+        assert.deepEqual(await keys(),[-12,-12,-12]);
+        await page.click('[data-wiz=cbnd]');
+        const download = page.waitForEvent('download');
+        await page.click('#exportBtn');
+        const bytes = [];
+        for await (const chunk of await (await download).createReadStream()) bytes.push(...chunk);
+        const downloaded = await keys();
+        t.diagnostic(JSON.stringify({downloaded,bytes}));
+        assert.deepEqual(downloaded,[-12,-12,baseline ? 0 : -12]);
+        if (await page.evaluate(() => typeof apiBuildCBNDBytes === 'function')) {
+            // 重新导入使投稿入口也从未编码过的缓存开始。不发送请求。
+            const api = await page.evaluate(() => {
+                handleFile(currentFileArrayBuffer,'midi');
+                return Array.from(apiBuildCBNDBytes());
+            });
+            assert.deepEqual(api,bytes);
+            assert.deepEqual(await keys(),downloaded);
+            assert.equal(await page.evaluate(data => parseCBND(Uint8Array.from(data).buffer).notes[0].key,bytes),0);
+        }
+    });
+
+    for (const size of [400,800]) {
+        check('Java ' + size + ' 脉冲 · 红石导出与语言刷新调用次数', async (page,t) => {
+            await page.check('[name=targetPlatform][value=java]');
+            await upload(page,pulses(size));
+            const body = await page.locator('#chainList pre').allTextContents();
+            assert.equal(body.length,1);
+            async function change(id,value) {
+                return page.evaluate(([id,value]) => {
+                    const el = document.getElementById(id);
+                    el.value = value;
+                    resetCalls();
+                    const start = performance.now();
+                    el.dispatchEvent(new Event('change',{bubbles:true}));
+                    return {...calls,ms:performance.now()-start};
+                },[id,value]);
+            }
+            const noWizard = await change('langSelect','ja');
+            await page.click('[data-wiz=rs]');
+            await page.click('#wizL2 [data-wiz=java]');
+            await page.click('#wizL3Java [data-wiz=structure]');
+            const info = await page.textContent('#rsInfo');
+            const theme = await change('themeSelect','light');
+            const lang = await change('langSelect','zh-CN');
+            t.diagnostic(JSON.stringify({noWizard,theme,lang}));
+            assert.notEqual(await page.textContent('#rsInfo'),info);
+            assert.deepEqual(await page.locator('#chainList pre').allTextContents(),body);
+            assert.equal(theme.java + theme.commands + theme.layout,0);
+            for (const item of [noWizard,lang]) {
+                assert.equal(item.java,baseline ? size+1 : 0);
+                assert.equal(item.ticks,baseline ? size*(size+3)/2 : 0);
+                assert.equal(item.commands,baseline ? 1 : 0);
+                assert.equal(item.layout,baseline ? (item === lang ? 3 : 1) : 0);
+                if (!baseline) assert.equal(item.indexes + item.waterfall,0);
+            }
+        });
+    }
+}
