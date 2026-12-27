@@ -950,7 +950,7 @@ function refreshLanguageUI(){
     if(typeof apiRenderQuotaCountdown==='function')apiRenderQuotaCountdown();
     if(typeof apiRefreshSortDir==='function')apiRefreshSortDir();
     if(typeof updatePlaylistSource==='function'&&apiSourceLabel)updatePlaylistSource(apiSourceLabel);
-    if(typeof renderLatestSongs==='function'&&lastLatestSongs)renderLatestSongs(lastLatestSongs);
+    if(lastLatestSongs&&!lastLatestSongs.length)renderLatestSongs(lastLatestSongs);
     if(typeof drawImportCanvas==='function')drawImportCanvas();
     const annStatus=document.getElementById('annStatus');
     if(annStatus&&typeof annLoaded!=='undefined'&&annLoaded){
@@ -958,7 +958,7 @@ function refreshLanguageUI(){
     }
     const shareBtnEl=document.getElementById('shareBtn');
     if(shareBtnEl&&!shareBtnEl.classList.contains('copied'))shareBtnEl.textContent=t("4f85");
-    if(apiDisplayedPage)apiPaintPage(apiDisplayedPage.params,apiDisplayedPage.data);
+    apiRefreshPageLabels();
 }
 function initLangSelect(){
     const el=document.getElementById('langSelect');
@@ -6212,7 +6212,7 @@ async function doExportRedstone(kind){
 let apiClient=null,apiPages=null,apiProbe=null;
 let apiOnline=null,apiLastError=null;
 let apiQuotaTimer=null;
-let apiCurPage=1,apiQuery='',apiSort='time',apiOrder='desc';
+let apiCurPage=1,apiSort='time',apiOrder='desc';
 let apiDisplayedPage=null,apiSearchTimer=null,playlistDownload=null;
 // W.1 分页和排序
 function apiLoadSort(){
@@ -6268,8 +6268,18 @@ function plHookResize(){
 async function apiRenderPage(page){
     if(document.getElementById('playlistModal').classList.contains('hidden'))return;
     clearTimeout(plResizeTimer);
+    clearTimeout(apiSearchTimer);
     const size=plLastSize=plCalcPageSize();
-    const params={page,size,query:apiQuery,sort:apiSort,order:apiOrder};
+    const query=document.getElementById('playlistSearch').value.trim();
+    const params={page,size,query,sort:apiSort,order:apiOrder};
+    const jump=document.getElementById('playlistJump');
+    // 请求发出后可能先回显缓存，再收到完整新页。保留等待期间用户新填的跳转目标。
+    let expectedJump=jump.value;
+    function syncJump(){
+        if(jump.value!==expectedJump)return;
+        expectedJump=String(apiCurPage);
+        if(jump.value!==expectedJump)jump.value=expectedJump;
+    }
     let cached;
     try{
         const result=await apiPages.run(signal=>apiClient.page(params,{
@@ -6277,6 +6287,7 @@ async function apiRenderPage(page){
             onCached(data){
                 cached=data;
                 apiPaintPage(params,data);
+                syncJump();
             }
         }));
         if(result.stale){
@@ -6292,7 +6303,10 @@ async function apiRenderPage(page){
         if(page>result.totalPages&&!result.items.length&&result.total){
             return apiRenderPage(result.totalPages);
         }
-        if(result!==cached)apiPaintPage(params,result);
+        if(result!==cached){
+            apiPaintPage(params,result);
+            syncJump();
+        }
     }catch(e){
         if(e.kind==='cancelled')return;
         if(e.kind==='network'||e.kind==='timeout')apiSetOnline(false,e);
@@ -6300,12 +6314,11 @@ async function apiRenderPage(page){
         if(apiDisplayedPage){
             // 失败时保留上一页，并恢复与它匹配的查询、排序和页码。
             const prev=apiDisplayedPage.params;
-            apiQuery=prev.query;
             apiSort=prev.sort;
             apiOrder=prev.order;
-            document.getElementById('playlistSearch').value=apiQuery;
+            document.getElementById('playlistSearch').value=prev.query;
             document.getElementById('apiSortField').value=apiSort;
-            document.getElementById('playlistJump').value=apiCurPage;
+            syncJump();
             apiRefreshSortDir();
             apiSaveSort();
         }else{
@@ -6314,49 +6327,62 @@ async function apiRenderPage(page){
         showToast(message,'error');
     }
 }
-function apiPaintPage(params,data){
+// 翻译只更新已展示页的文案，不修改查询、分页、请求和输入控件。
+function apiRefreshPageLabels(){
+    if(!apiDisplayedPage)return;
+    const {params,data}=apiDisplayedPage;
     const listEl=document.getElementById('playlistList');
-    apiDisplayedPage={params,data};
-    let page=params.page;
-    const items=data.items||[];
-    const totalPages=data.totalPages||1;
-    if(page>totalPages)page=totalPages;
-    apiCurPage=page;
-    if(items.length===0){
+    if(!data.items.length){
         listEl.innerHTML='<div style="color:var(--text-muted); padding:20px; text-align:center;">'
             +(params.query?t("59b8")+'<br><span style="font-size:12px;color:var(--text-secondary);">'+t("0362")+'</span>':t("9380"))+'</div>';
     }else{
+        listEl.querySelectorAll('.playlist-item').forEach(function(el,i){
+            const song=data.items[i];
+            const loop=el.querySelector('.pl-card-head .pl-badge');
+            if(loop)loop.textContent=t("6095");
+            const source=el.querySelector('.pl-source');
+            if(source){
+                source.title=t("10b7");
+                source.textContent=plSourceLabel(song.sourceType);
+            }
+            const license=el.querySelector('.pl-license');
+            if(license){
+                license.title=t("38e7");
+                license.textContent=plLicenseLabel(song.licenseType);
+            }
+            const credit=el.querySelector('.pl-card-source');
+            if(credit){
+                credit.title=t("af7b")+': '+song.source.trim();
+                credit.textContent=t("61e2")+': '+song.source.trim();
+            }
+            const geo=el.querySelector('.pl-card-geo');
+            if(geo)geo.textContent=t("cab1",{where:String(song.geo).trim()}).trim();
+            el.title=song.name+'　ID '+song.id+(geo?'\n'+geo.textContent:'');
+        });
+    }
+    document.getElementById('playlistPageInfo').textContent=t("8d79",{page:apiCurPage,total:data.totalPages});
+}
+function apiPaintPage(params,data){
+    const listEl=document.getElementById('playlistList');
+    apiDisplayedPage={params,data};
+    const {items,totalPages}=data;
+    const page=apiCurPage=Math.min(params.page,totalPages);
+    if(items.length){
         listEl.innerHTML=items.map(function(song){
             const dur=song.durationSec!=null?fmtDuration(song.durationSec):'--:--';
             const group=(song.instrumentGroups!=null?song.instrumentGroups:'--');
             const tempo=song.tempo!=null?song.tempo:'--';
             const dl=song.downloads||0;
-            const loopTag=song.supportsLoop
-                ?'<span class="pl-badge">'+t("6095")+'</span>'
-                :'';
-            const stLabel=plSourceLabel(song.sourceType);
-            const ltLabel=plLicenseLabel(song.licenseType);
-            let rightsHtml='';
-            if(stLabel||ltLabel){
-                rightsHtml='<div class="pl-card-rights">'
-                    +(stLabel?'<span class="pl-badge pl-source" title="'+escapeHtml(t("10b7"))+'">'+escapeHtml(stLabel)+'</span>':'')
-                    +(ltLabel?'<span class="pl-badge pl-license" title="'+escapeHtml(t("38e7"))+'">'+escapeHtml(ltLabel)+'</span>':'')
-                    +'</div>';
-            }
-            const srcText=(song.source!=null)?String(song.source).trim():'';
-            const sourceHtml=srcText
-                ?'<div class="pl-card-source" title="'+escapeHtml(t("af7b")+': '+srcText)+'">'
-                    +escapeHtml(t("61e2"))+': '+escapeHtml(srcText)+'</div>'
-                :'';
-            const tip=song.name+'　ID '+song.id
-                +(song.geo?'\n'+String(t("cab1",{where:song.geo})).trim():'');
-            const geoText=(song.geo!=null)?String(song.geo).trim():'';
-            const geoHtml=geoText
-                ?'<div class="pl-card-geo">'+escapeHtml(String(t("cab1",{where:geoText})).trim())+'</div>'
-                :'';
+            const loopTag=song.supportsLoop?'<span class="pl-badge"></span>':'';
+            const source=PL_SOURCE_LABEL[Number(song.sourceType)];
+            const license=PL_LICENSE_LABEL[Number(song.licenseType)];
+            const rightsHtml=source||license?'<div class="pl-card-rights">'
+                +(source?'<span class="pl-badge pl-source"></span>':'')
+                +(license?'<span class="pl-badge pl-license"></span>':'')+'</div>':'';
+            const sourceHtml=song.source.trim()?'<div class="pl-card-source"></div>':'';
+            const geoHtml=String(song.geo).trim()?'<div class="pl-card-geo"></div>':'';
             return '<div class="playlist-item" data-id="'+escapeHtml(song.id)+'" data-type="cbnd"'
-                +' data-name="'+escapeHtml(song.name)+'"'
-                +' title="'+escapeHtml(tip)+'">'
+                +' data-name="'+escapeHtml(song.name)+'">'
                 +'<div class="pl-card-head"><span>#'+escapeHtml(String(song.id))+'</span>'+loopTag+'</div>'
                 +'<div class="pl-card-name">'+escapeHtml(song.name)+'</div>'
                 +'<div class="pl-card-meta">'
@@ -6399,14 +6425,11 @@ function apiPaintPage(params,data){
             });
         });
     }
-    const info=document.getElementById('playlistPageInfo');
-    if(info)info.textContent=t("8d79",{page:page,total:totalPages});
+    apiRefreshPageLabels();
     const prev=document.getElementById('playlistPrev');
     const next=document.getElementById('playlistNext');
     if(prev)prev.disabled=(page<=1);
     if(next)next.disabled=(page>=totalPages);
-    const jump=document.getElementById('playlistJump');
-    if(jump){jump.value=page;}
 }
 function fmtDuration(sec){
     if(sec==null||isNaN(sec))return '';
@@ -6426,27 +6449,31 @@ function closePlaylist(){
     document.body.style.overflow='';
 }
 function initPlaylistEvents(){
+    const search=document.getElementById('playlistSearch');
+    function navigate(page){
+        // 搜索防抖中或请求尚未返回就关闭时，旧页码只适用于原来的查询和排序。
+        const prev=apiDisplayedPage&&apiDisplayedPage.params;
+        const same=prev&&prev.query===search.value.trim()&&prev.sort===apiSort
+            &&prev.order===apiOrder&&prev.size===plCalcPageSize();
+        apiRenderPage(same?page:1);
+    }
     document.getElementById('openPlaylistBtn').addEventListener('click',function(){
         document.getElementById('playlistModal').classList.remove('hidden');
         document.body.style.overflow='hidden';
-        document.getElementById('playlistSearch').value=apiQuery;
-        apiRenderPage(apiCurPage);
+        navigate(apiCurPage);
     });
     document.getElementById('closePlaylistBtn').addEventListener('click',closePlaylist);
     document.getElementById('playlistPrev').addEventListener('click',function(){
-        if(apiCurPage>1)apiRenderPage(apiCurPage-1);
+        if(apiCurPage>1)navigate(apiCurPage-1);
     });
     document.getElementById('playlistNext').addEventListener('click',function(){
-        apiRenderPage(apiCurPage+1);
+        navigate(apiCurPage+1);
     });
     document.getElementById('playlistJumpBtn').addEventListener('click',function(){
         const page=parseInt(document.getElementById('playlistJump').value,10);
-        if(page>=1)apiRenderPage(page);
+        if(page>=1)navigate(page);
     });
-    const search=document.getElementById('playlistSearch');
     function submitSearch(){
-        clearTimeout(apiSearchTimer);
-        apiQuery=search.value.trim();
         apiRenderPage(1);
     }
     search.addEventListener('input',function(){
@@ -6472,8 +6499,6 @@ function apiInitSortBar(){
     sel.value=apiSort;
     apiRefreshSortDir();
     function applySort(){
-        clearTimeout(apiSearchTimer);
-        apiQuery=document.getElementById('playlistSearch').value.trim();
         apiSaveSort();
         apiRefreshSortDir();
         apiRenderPage(1);
@@ -6625,10 +6650,19 @@ function apiResetRights(){
     apiSyncSourceRow();
 }
 // W.5 投稿。校验、查重和上传由客户端完成，页面只读取输入并显示结果。
+function apiReadUploadDraft(){
+    return {
+        name:document.getElementById('apiUploadName').value,
+        sourceType:document.getElementById('apiUploadSourceType').value,
+        licenseType:document.getElementById('apiUploadLicenseType').value,
+        source:document.getElementById('apiUploadSource').value
+    };
+}
 async function apiUploadCurrentSong(){
     const btn=document.getElementById('apiUploadBtn');
     if(btn.disabled||currentFileOrigin!=='local'||!currentNotes.length)return;
     const file=currentFileArrayBuffer;
+    const draft=apiReadUploadDraft();
     const statusEl=document.getElementById('apiUploadStatus');
     function setStatus(text,color='var(--text-muted)'){
         statusEl.style.color=color;
@@ -6638,24 +6672,19 @@ async function apiUploadCurrentSong(){
     btn.disabled=true;
     try{
         setStatus(t("6b7b"));
-        await apiLoadRights();
-        if(file!==currentFileArrayBuffer)return;
-        const rawName=document.getElementById('apiUploadName').value.trim()
-            ||originalFileName.trim()||currentSongName.trim()||'upload';
+        // 等待配额规则和查重期间仍可编辑，提交只使用点击时的内容。
+        const rawName=draft.name.trim()||originalFileName.trim()||currentSongName.trim()||'upload';
         const name=stripFileExt(rawName)||'upload';
-        const fields={
-            sourceType:document.getElementById('apiUploadSourceType').value,
-            licenseType:document.getElementById('apiUploadLicenseType').value,
-            source:document.getElementById('apiUploadSource').value
-        };
         let bytes;
         try{
             bytes=apiBuildCBNDBytes();
         }catch(e){
             throw new Error(t("43c2")+e.message);
         }
+        await apiLoadRights();
+        if(file!==currentFileArrayBuffer)return;
         setStatus(t("3324"));
-        const result=await apiClient.submit({name,bytes,...fields},{
+        const result=await apiClient.submit({...draft,name,bytes},{
             rights:apiRights,
             onUploading(){
                 if(file!==currentFileArrayBuffer)throw new CBNoteLibrary.LibraryError('cancelled');
@@ -6684,7 +6713,8 @@ async function apiUploadCurrentSong(){
             showToast(t("ff50",vars),'ok');
             apiRenderPage(1);
         }
-        apiResetRights();
+        const current=apiReadUploadDraft();
+        if(Object.keys(draft).every(key=>draft[key]===current[key]))apiResetRights();
     }catch(e){
         if(file!==currentFileArrayBuffer||e.kind==='cancelled')return;
         const reason=apiErrorMessage(e);

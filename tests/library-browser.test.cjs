@@ -81,7 +81,7 @@ async function open(t, file, handler = () => undefined, query = 'notice=false') 
             if (Buffer.isBuffer(output)) {
                 await route.fulfill({ body: output, contentType: 'application/octet-stream', headers });
             } else if (output.http) {
-                await route.fulfill({ status: output.http, json: output.json, headers });
+                await route.fulfill({ status: output.http, json: output.json, headers: { ...headers, ...output.headers } });
             } else {
                 await route.fulfill({ json: output, headers });
             }
@@ -161,6 +161,25 @@ async function snapshot(page) {
         snap: document.querySelector('#enableSnap').disabled
     }));
 }
+async function changeLanguage(page, value) {
+    // 程序化派发 change，避免测试工具主动移动当前输入焦点。
+    await page.evaluate(lang => {
+        const select = document.querySelector('#langSelect');
+        select.value = lang;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, value);
+}
+async function fillDraft(page, [name, type, license, source]) {
+    await page.fill('#apiUploadName', name);
+    await page.selectOption('#apiUploadSourceType', type);
+    await page.selectOption('#apiUploadLicenseType', license);
+    await page.fill('#apiUploadSource', source);
+}
+async function readDraft(page) {
+    return page.evaluate(() => ['Name', 'SourceType', 'LicenseType', 'Source']
+        .map(suffix => document.getElementById('apiUpload' + suffix).value));
+}
+
 for (const file of ['dev.html', 'index.html']) {
     test(file + ' 完全离线导入 MIDI、NBS、CBND，试听、循环与跨平台导出', async t => {
         const { page, calls } = await open(t, file, () => 'offline');
@@ -225,6 +244,40 @@ for (const file of ['dev.html', 'index.html']) {
         assert.deepEqual(await snapshot(page), online);
         await importFile(page, '另一首.mid');
         assert.equal(await page.inputValue('#apiUploadName'), '另一首');
+    });
+
+    test(file + ' 无效本地导入保留当前文件身份、投稿、分享、试听和导出', async t => {
+        const { page } = await open(t, file);
+        async function failImport() {
+            const before = await snapshot(page);
+            const count = await page.locator('.toast.t-error').count();
+            await page.setInputFiles('#fileInput', {
+                name: '损坏.mid', mimeType: 'audio/midi', buffer: Buffer.from('invalid')
+            });
+            await page.waitForFunction(n => document.querySelectorAll('.toast.t-error').length > n, count);
+            // 浏览器会更新原生文件选择框，已确认的曲谱身份应保持不变。
+            assert.deepEqual({ ...await snapshot(page), file: before.file }, before);
+        }
+        await importFile(page, '有效.mid');
+        const draft = ['自定义投稿名', '2', '3', '本地测试'];
+        await fillDraft(page, draft);
+        const local = await download(page, 'cbnd');
+        assert.equal(local.name, '有效.cbnd');
+        await page.click('#playBtn');
+        await page.waitForSelector('#playBtn.running');
+        await failImport();
+        assert.ok(await page.isVisible('#playBtn.running'));
+        await page.click('#stopBtn');
+        assert.deepEqual(await readDraft(page), draft);
+        assert.deepEqual(await download(page, 'cbnd'), local);
+        await page.click('#latestSongs .playlist-item');
+        await page.waitForSelector('#playBtn.running');
+        await page.click('#stopBtn');
+        const online = await download(page, 'cbnd');
+        await failImport();
+        await page.click('#shareBtn');
+        assert.equal(await page.evaluate(() => observed.copied), 'https://c.zero0.asia/?shareid=42');
+        assert.deepEqual(await download(page, 'cbnd'), online);
     });
 
     test(file + ' 旧下载晚于本地导入完成时，不能切回在线曲谱或自动播放', async t => {
@@ -324,6 +377,182 @@ for (const file of ['dev.html', 'index.html']) {
         await page.waitForTimeout(100);
         assert.equal(await page.textContent(title), '新排序');
         assert.equal(calls.length, count);
+    });
+
+    test(file + ' 指纹更新后重新加载单页，离线显示新版快照并在恢复时重新验证', async t => {
+        const refreshing = gate();
+        let offline = false, version = 0;
+        const { page, calls } = await open(t, file, async call => {
+            if (offline) return 'offline';
+            if (call.path !== '/api/songs') return;
+            if (++version === 2) await refreshing.hold();
+            return {
+                http: 200,
+                headers: { ETag: '"e' + version + '"' },
+                json: { ...list([{ ...song, name: '版本' + version }]), sha256: 'fp' + version }
+            };
+        });
+        const pages = () => calls.filter(c => c.path === '/api/songs');
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', '版本1');
+        await page.click('#closePlaylistBtn');
+        await page.click('#openPlaylistBtn');
+        await refreshing.started;
+        assert.equal(pages()[1].query.get('sha256'), 'fp1');
+        await page.fill('#playlistJump', '3');
+        await changeLanguage(page, 'en');
+        refreshing.release();
+        await waitText(page, '#playlistList', '版本2');
+        assert.equal(await page.inputValue('#playlistJump'), '3');
+        offline = true;
+        await page.reload();
+        await page.waitForSelector('#apiStatus');
+        const failed = page.waitForEvent('requestfailed', request => request.url().includes('/api/songs?'));
+        await page.click('#openPlaylistBtn');
+        await failed;
+        await waitText(page, '#playlistList', '版本2');
+        assert.equal(await page.locator('#playlistList .playlist-item').count(), 1);
+        await page.click('#closePlaylistBtn');
+        offline = false;
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', '版本3');
+        assert.ok(await page.isHidden('#apiStatus'));
+        assert.deepEqual(pages().map(c => c.query.get('sha256')), [null, 'fp1', null, null]);
+        assert.ok(pages().every(c => !c.headers['if-none-match']));
+    });
+
+    test(file + ' 切换语言保留跳转草稿、焦点、输入选区和排序，只更新列表文案', async t => {
+        const search = gate();
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path === '/api/search') {
+                await search.hold();
+                return list([{ ...song, name: call.query.get('q') }]);
+            }
+        });
+        const requests = () => calls.filter(c => ['/api/songs', '/api/search'].includes(c.path));
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', '原创');
+        await page.fill('#playlistJump', '3');
+        await page.focus('#playlistJump');
+        await changeLanguage(page, 'en');
+        assert.equal(await page.inputValue('#playlistJump'), '3');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'playlistJump');
+        assert.equal(await page.textContent('#playlistPageInfo'), 'Page 1 / 3');
+        assert.equal(await page.textContent('#playlistList .pl-source'), 'Original work');
+        assert.match(await page.textContent('#playlistList .pl-card-geo'), /Uploaded from/);
+        assert.equal(requests().length, 1);
+        await page.click('#playlistJumpBtn');
+        await waitText(page, '#playlistPageInfo', 'Page 3 / 3');
+        await page.selectOption('#apiSortField', 'name');
+        await waitText(page, '#playlistPageInfo', 'Page 1 / 3');
+        assert.equal(await page.inputValue('#playlistJump'), '1');
+        const sorted = page.waitForResponse(r => r.url().includes('sort=name&order=asc'));
+        await page.click('#apiSortDir');
+        await sorted;
+        await page.evaluate(() => {
+            const el = document.querySelector('#playlistSearch');
+            el.focus();
+            el.value = '  新关键词  ';
+            el.setSelectionRange(2, 5, 'backward');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await changeLanguage(page, 'ja');
+        assert.deepEqual(await page.evaluate(() => {
+            const el = document.activeElement;
+            return [el.id, el.value, el.selectionStart, el.selectionEnd, el.selectionDirection];
+        }), ['playlistSearch', '  新关键词  ', 2, 5, 'backward']);
+        await search.started;
+        const count = requests().length;
+        await changeLanguage(page, 'zh-TW');
+        assert.equal(await page.inputValue('#apiSortField'), 'name');
+        assert.match(await page.textContent('#apiSortDir'), /↑/);
+        search.release();
+        await waitText(page, '#playlistList', '新关键词');
+        assert.equal(requests().length, count);
+        assert.equal(requests().at(-1).query.toString(), new URLSearchParams({
+            q: '新关键词', page: 1, size: 12, sort: 'name', order: 'asc'
+        }).toString());
+        assert.equal(await page.inputValue('#playlistJump'), '1');
+    });
+
+    test(file + ' 从末页搜索并排序，关闭再打开按新查询第一页恢复，忽略旧响应', async t => {
+        const pending = gate();
+        let searches = 0;
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path !== '/api/search') return;
+            if (++searches === 1) {
+                await pending.hold();
+                return list([{ ...song, name: '已取消' }]);
+            }
+            return list([{ ...song, name: '新的第' + call.query.get('page') + '页' }]);
+        });
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', song.name);
+        await page.fill('#playlistJump', '3');
+        await page.click('#playlistJumpBtn');
+        await waitText(page, '#playlistPageInfo', '3 / 3');
+        await page.fill('#playlistSearch', '搜索词');
+        await page.selectOption('#apiSortField', 'id');
+        await pending.started;
+        await changeLanguage(page, 'en');
+        await page.click('#closePlaylistBtn');
+        await page.click('#openPlaylistBtn');
+        await waitText(page, '#playlistList', '新的第');
+        pending.release();
+        await changeLanguage(page, 'zh-CN');
+        assert.equal(await page.textContent('#playlistList .pl-card-name'), '新的第1页');
+        assert.equal(await page.inputValue('#playlistJump'), '1');
+        assert.equal(await page.inputValue('#playlistSearch'), '搜索词');
+        assert.equal(await page.inputValue('#apiSortField'), 'id');
+        assert.deepEqual(calls.filter(c => c.path === '/api/search').map(c => c.query.get('page')), ['1', '1']);
+    });
+
+    test(file + ' 同曲投稿期间编辑下一份草稿，已发出的 POST 成功后不能清空编辑', async t => {
+        const pending = gate();
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path === '/api/upload') await pending.hold();
+        });
+        await importFile(page);
+        await fillDraft(page, ['提交名', '2', '3', '来源 A']);
+        await page.click('#apiUploadBtn');
+        await pending.started;
+        await fillDraft(page, ['新草稿', '4', '7', '来源 B']);
+        await page.evaluate(() => document.querySelector('#apiUploadBtn').click());
+        pending.release();
+        await waitText(page, '#apiUploadStatus', '待审核编号 123');
+        assert.deepEqual(await readDraft(page), ['新草稿', '4', '7', '来源 B']);
+        const posts = calls.filter(c => c.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].query.get('name'), '提交名.cbnd');
+        assert.equal(posts[0].query.get('source'), '来源 A');
+    });
+
+    test(file + ' 等待许可规则时锁定点击时的投稿内容，换曲后忽略已发出的旧投稿结果', async t => {
+        const quota = gate(), posting = gate();
+        const { page, calls } = await open(t, file, async call => {
+            if (call.path === '/api/upload/quota') await quota.hold();
+            if (call.path === '/api/upload') await posting.hold();
+        });
+        await importFile(page);
+        await quota.started;
+        const first = ['已确认', '2', '6', '原始来源'];
+        await fillDraft(page, first);
+        await page.click('#apiUploadBtn');
+        await fillDraft(page, ['未确认', '1', '2', '编辑中']);
+        quota.release();
+        await posting.started;
+        const posts = calls.filter(c => c.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.deepEqual(Object.fromEntries(posts[0].query), {
+            name: '已确认.cbnd', sourceType: '2', licenseType: '6', source: '原始来源'
+        });
+        await importFile(page, '下一首.mid', midi(62));
+        await fillDraft(page, ['下一首', '4', '7', '新来源']);
+        posting.release();
+        await page.waitForFunction(() => !document.querySelector('#apiUploadBtn').disabled);
+        assert.deepEqual(await readDraft(page), ['下一首', '4', '7', '新来源']);
+        assert.equal(await page.textContent('#apiUploadStatus'), '');
+        assert.equal(calls.filter(c => c.path === '/api/upload/quota').length, 1);
     });
 
     test(file + ' 表单校验、预检重复、审核编号及配额，模拟 POST 与实际导出字节相同', async t => {
