@@ -224,3 +224,38 @@ test('预处理复用由核心决定，调用者可传入上次只读结果，�
     assert.throws(()=>core.compilePrepared(first,{platform:'java'}),/compileScore/);
     assert.throws(()=>core.compilePrepared(first,{octaveShift:1}),/compileScore/);
 });
+
+test('双平台结构及存档的坐标、朝向、分层边界与前两条指令', () => {
+    const commands=total=>frozen({resetCmd:'reset',cycleCmd:'cycle',
+        chainCmds:Array.from({length:total-2},(_,i)=>({cmd:'chain-'+i}))});
+    const directions=['down','up','north','south','west','east'];
+    const deltas=[[0,-1,0],[0,1,0],[0,0,-1],[0,0,1],[-1,0,0],[1,0,0]];
+    for(const format of ['structure','mcworld']){
+        const width=format==='structure'?8:16,layer=width*width;
+        const full=core.buildCommandLayout(commands(layer),{format});
+        assert.deepEqual(full.size,[width,1,width]);
+        assert.equal(full.blockAt(layer-1).facing,format==='structure'?'up':'west');
+        for(const layout of ['default','horizontal','vertical']){
+            const data=commands(2*layer+1);
+            const {size,total,blockAt}=core.buildCommandLayout(data,{format,layout});
+            assert.equal(total,2*layer+1);
+            assert.deepEqual(size,layout==='default'?[width,3,width]:layout==='vertical'?[1,total,1]:[1,1,total]);
+            assert.throws(()=>blockAt(-1),RangeError);
+            assert.throws(()=>blockAt(total),RangeError);
+            const unique=new Set();
+            for(let i=0;i<total;i++){
+                const {x,y,z,cmd,blockName,auto,facing,facingDirection}=blockAt(i);
+                unique.add([x,y,z].join(','));
+                assert.ok([x,y,z].every((v,j)=>v>=0&&v<size[j]));
+                assert.equal(cmd,i<2?['reset','cycle'][i]:'chain-'+(i-2));
+                assert.equal(auto,i<2?0:1);
+                assert.equal(blockName,'minecraft:'+['','repeating_','chain_'][Math.min(2,i)]+'command_block');
+                assert.equal(facing,directions[facingDirection]);
+                if(i+1===total)continue;
+                const next=blockAt(i+1);
+                assert.deepEqual([next.x-x,next.y-y,next.z-z],deltas[facingDirection]);
+            }
+            assert.equal(unique.size,total);
+        }
+    }
+});

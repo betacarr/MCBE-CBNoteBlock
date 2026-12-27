@@ -2996,7 +2996,7 @@ function currentBlockLayout(){
 function updateBlockLayoutHint(){
     if(lastCompilation){
         lastCompilation.verticalBlocks=currentBlockLayout()==='vertical'?
-            2+getExportData(WIZ.edition).chainCmds.length:0;
+            buildCommandLayout(getExportData(WIZ.edition),{layout:'vertical'}).total:0;
     }
     renderBlockLayoutHint();
 }
@@ -3010,41 +3010,9 @@ function renderBlockLayoutHint(){
     el.style.display=msg?'block':'none';
 }
 async function exportJavaNBTStructure(){
-    const {resetCmd,cycleCmd,chainCmds}=getExportData('java');
-    if(!chainCmds.length){showToast(t("5a0f"),'warn');return;}
-    const LAYER_W=8,LAYER_D=8;
-    const PER_LAYER=LAYER_W*LAYER_D;
-    const HEAD=2;
-    const total=HEAD+chainCmds.length;
-    const layout=currentBlockLayout();
-    const layers=(layout==='default')?Math.ceil(total/PER_LAYER):total;
-    function posOf(idx){
-        if(layout==='vertical')return {x:0,y:idx,z:0};
-        if(layout==='horizontal')return {x:0,y:0,z:idx};
-        const layer=Math.floor(idx/PER_LAYER);
-        const within=idx%PER_LAYER;
-        const row=Math.floor(within/LAYER_W);
-        const col=within%LAYER_W;
-        const reverse=(layer%2===1);
-        let z,x;
-        if(!reverse){
-            z=row;
-            x=(row%2===0)?col:(LAYER_W-1-col);
-        }else{
-            z=LAYER_D-1-row;
-            x=(row%2===0)?col:(LAYER_W-1-col);
-        }
-        return {x,y:layer,z};
-    }
-    function facingOf(a,b){
-        if(b.y>a.y)return 'up';
-        if(b.y<a.y)return 'down';
-        if(b.x>a.x)return 'east';
-        if(b.x<a.x)return 'west';
-        if(b.z>a.z)return 'south';
-        if(b.z<a.z)return 'north';
-        return 'up';
-    }
+    const data=getExportData('java');
+    if(!data.chainCmds.length){showToast(t("5a0f"),'warn');return;}
+    const {size,total,blockAt}=buildCommandLayout(data,{layout:currentBlockLayout()});
     const paletteMap=new Map();
     const palette=[{Name:'minecraft:air'}];
     function getStateIdx(name,props){
@@ -3057,40 +3025,13 @@ async function exportJavaNBTStructure(){
     }
     const blocks=[];
     for(let i=0;i<total;i++){
-        const p=posOf(i);
-        let facing;
-        if(layout==='vertical')facing='up';
-        else if(layout==='horizontal')facing='south';
-        else{
-            const within=i%PER_LAYER;
-            const isLastOfLayer=(within===PER_LAYER-1);
-            if(isLastOfLayer)facing='up';
-            else if(i===total-1)facing=(i>0)?facingOf(posOf(i-1),p):'up';
-            else facing=facingOf(p,posOf(i+1));
-        }
-        let name,cmd,auto;
-        if(i===0){
-            name='minecraft:command_block';
-            cmd=resetCmd;
-            auto=0;
-        }else if(i===1){
-            name='minecraft:repeating_command_block';
-            cmd=cycleCmd;
-            auto=0;
-        }else{
-            name='minecraft:chain_command_block';
-            cmd=chainCmds[i-HEAD].cmd;
-            auto=1;
-        }
-        const props={facing,conditional:'false'};
-        const stateIdx=getStateIdx(name,props);
+        const {x,y,z,blockName,cmd,auto,facing}=blockAt(i);
+        const state=getStateIdx(blockName,{facing,conditional:'false'});
         blocks.push({
-            pos:[p.x,p.y,p.z],
-            state:stateIdx,
-            nbt:{Command:cmd,auto:auto,conditionMet:0,Powered:0}
+            pos:[x,y,z],state,
+            nbt:{Command:cmd,auto,conditionMet:0,Powered:0}
         });
     }
-    const size=(layout==='vertical')?[1,total,1]:(layout==='horizontal')?[1,1,total]:[LAYER_W,layers,LAYER_D];
     const root=buildStructureNBT(size,palette,blocks);
     const nbtBytes=serializeNBTCompound(root);
     const gz=await gzipBytes(nbtBytes);
@@ -3132,52 +3073,9 @@ function bPutVal(a,type,val){
 function bSerializeBE(root){const a=[];bPutTag(a,10,'',root);return new Uint8Array(a);}
 // Q.3 基岩版结构生成
 async function exportBedrockNBTStructure(){
-    const {resetCmd,cycleCmd,chainCmds}=getExportData('bedrock');
-    if(!chainCmds.length){showToast(t("5a0f"),'warn');return;}
-    const LAYER_W=8,LAYER_D=8;
-    const PER_LAYER=LAYER_W*LAYER_D;
-    const HEAD=2;
-    const total=HEAD+chainCmds.length;
-    const layout=currentBlockLayout();
-    const layers=(layout==='default')?Math.ceil(total/PER_LAYER):total;
-    function posOf(idx){
-        if(layout==='vertical')return {x:0,y:idx,z:0};
-        if(layout==='horizontal')return {x:0,y:0,z:idx};
-        const layer=Math.floor(idx/PER_LAYER);
-        const within=idx%PER_LAYER;
-        const row=Math.floor(within/LAYER_W);
-        const col=within%LAYER_W;
-        const reverse=(layer%2===1);
-        let z,x;
-        if(!reverse){
-            z=row;
-            x=(row%2===0)?col:(LAYER_W-1-col);
-        }else{
-            z=LAYER_D-1-row;
-            x=(row%2===0)?col:(LAYER_W-1-col);
-        }
-        return {x,y:layer,z};
-    }
-    function facingOf(a,b){
-        if(b.y>a.y)return 'up';
-        if(b.y<a.y)return 'down';
-        if(b.x>a.x)return 'east';
-        if(b.x<a.x)return 'west';
-        if(b.z>a.z)return 'south';
-        if(b.z<a.z)return 'north';
-        return 'up';
-    }
-    function facingToBE(f){
-        switch(f){
-            case 'down':return 0;
-            case 'up':return 1;
-            case 'north':return 2;
-            case 'south':return 3;
-            case 'west':return 4;
-            case 'east':return 5;
-            default:return 1;
-        }
-    }
+    const data=getExportData('bedrock');
+    if(!data.chainCmds.length){showToast(t("5a0f"),'warn');return;}
+    const {size,total,blockAt}=buildCommandLayout(data,{layout:currentBlockLayout()});
     const palette=[];
     const paletteMap=new Map();
     function getPaletteIdx(name,states){
@@ -3189,39 +3087,14 @@ async function exportBedrockNBTStructure(){
         return i;
     }
     getPaletteIdx('minecraft:air',{});
-    const sizeX=(layout==='default')?LAYER_W:1,sizeY=(layout==='horizontal')?1:layers,sizeZ=(layout==='default')?LAYER_D:((layout==='horizontal')?total:1);
+    const [sizeX,sizeY,sizeZ]=size;
     const totalBlocks=sizeX*sizeY*sizeZ;
     const blockIndices=new Array(totalBlocks).fill(0);
     const blockPositionData=new Map();
     for(let i=0;i<total;i++){
-        const p=posOf(i);
-        let facingJava;
-        if(layout==='vertical')facingJava='up';
-        else if(layout==='horizontal')facingJava='south';
-        else{
-            const within=i%PER_LAYER;
-            const isLastOfLayer=(within===PER_LAYER-1);
-            if(isLastOfLayer)facingJava='up';
-            else if(i===total-1)facingJava=(i>0)?facingOf(posOf(i-1),p):'up';
-            else facingJava=facingOf(p,posOf(i+1));
-        }
-        const facingDir=facingToBE(facingJava);
-        let blockName,cmd,auto;
-        if(i===0){
-            blockName='minecraft:command_block';
-            cmd=resetCmd;
-            auto=0;
-        }else if(i===1){
-            blockName='minecraft:repeating_command_block';
-            cmd=cycleCmd;
-            auto=0;
-        }else{
-            blockName='minecraft:chain_command_block';
-            cmd=chainCmds[i-HEAD].cmd;
-            auto=1;
-        }
-        const stateIdx=getPaletteIdx(blockName,{facing_direction:facingDir,conditional_bit:0});
-        const flatIdx=p.x*sizeY*sizeZ+p.y*sizeZ+p.z;
+        const {x,y,z,blockName,cmd,auto,facingDirection}=blockAt(i);
+        const stateIdx=getPaletteIdx(blockName,{facing_direction:facingDirection,conditional_bit:0});
+        const flatIdx=x*sizeY*sizeZ+y*sizeZ+z;
         blockIndices[flatIdx]=stateIdx;
         blockPositionData.set(String(flatIdx),[
             {name:'block_entity_data',type:10,value:[
@@ -3733,7 +3606,8 @@ function mcwBuildManifestWithLdb(logNumber,fileNumber,fileSize,smallestKey,large
 }
 // R.14 主流程
 async function exportMcWorld(){
-    const {name:sbName,resetCmd,cycleCmd,chainCmds}=getExportData('bedrock');
+    const data=getExportData('bedrock');
+    const {name:sbName,chainCmds}=data;
     if(!chainCmds.length){showToast(t("5a0f"),'warn');return;}
     const worldName=(originalFileName||currentSongName||'CommandBlockMusic').trim()||'CommandBlockMusic';
     const now=new Date();
@@ -3746,62 +3620,19 @@ async function exportMcWorld(){
     const durationSec=Math.round(maxTick/20);
     const durationStr=`${Math.floor(durationSec/60)}:${pad(durationSec%60)}`;
     const instrumentCount=new Set(chainCmds.filter(c=>!c.isLoop).map(c=>c.instrument)).size;
-    const LAYER_W=16,LAYER_D=16;
-    const PER_LAYER=LAYER_W*LAYER_D;
-    const HEAD=2;
-    const total=HEAD+chainCmds.length;
-    const layout=currentBlockLayout();
-    const layers=(layout==='default')?Math.ceil(total/PER_LAYER):total;
+    const {size,total,blockAt}=buildCommandLayout(data,{layout:currentBlockLayout(),format:'mcworld'});
+    const layers=size[1];
     const START_Y=-60;
     const MAX_WORLD_Y=319;
     const maxWorldY=START_Y+layers-1;
-    if(layout!=='horizontal'&&maxWorldY>MAX_WORLD_Y){
+    if(maxWorldY>MAX_WORLD_Y){
         showToast(t("7203",{total:total,layers:layers,maxWorldY:maxWorldY,maxHeight:MAX_WORLD_Y}),'error',15000);
         return;
     }
-    function posOf(idx){
-        if(layout==='vertical')return {x:0,y:idx,z:0};
-        if(layout==='horizontal')return {x:0,y:0,z:idx};
-        const layer=Math.floor(idx/PER_LAYER);
-        const within=idx%PER_LAYER;
-        const row=Math.floor(within/LAYER_W);
-        const col=within%LAYER_W;
-        const reverse=(layer%2===1);
-        let z,x;
-        if(!reverse){z=row;x=(row%2===0)?col:(LAYER_W-1-col);}
-        else{z=LAYER_D-1-row;x=(row%2===0)?col:(LAYER_W-1-col);}
-        return {x,y:layer,z};
-    }
-    function facingOf(a,b){
-        if(b.y>a.y)return 1;
-        if(b.y<a.y)return 0;
-        if(b.x>a.x)return 5;
-        if(b.x<a.x)return 4;
-        if(b.z>a.z)return 3;
-        if(b.z<a.z)return 2;
-        return 1;
-    }
-    const cmdBlocks=[];
-    for(let i=0;i<total;i++){
-        const p=posOf(i);
-        let facing;
-        if(layout==='vertical')facing=1;
-        else if(layout==='horizontal')facing=3;
-        else{
-            const within=i%PER_LAYER;
-            const isLastOfLayer=(within===PER_LAYER-1);
-            if(i===total-1){if(i===0)facing=1;else facing=facingOf(posOf(i-1),posOf(i));}
-            else if(isLastOfLayer)facing=1;
-            else facing=facingOf(p,posOf(i+1));
-        }
-        let blockName,cmd,auto;
-        if(i===0){blockName='minecraft:command_block';cmd=resetCmd;auto=0;}
-        else if(i===1){blockName='minecraft:repeating_command_block';cmd=cycleCmd;auto=0;}
-        else{blockName='minecraft:chain_command_block';cmd=chainCmds[i-HEAD].cmd;auto=1;}
-        cmdBlocks.push({worldX:p.x,worldY:START_Y+p.y,worldZ:p.z,blockName,facing,cmd,auto});
-    }
     const subChunkMap=new Map();
-    for(const b of cmdBlocks){
+    for(let i=0;i<total;i++){
+        const {x,y,z,blockName,cmd,auto,facingDirection}=blockAt(i);
+        const b={worldX:x,worldY:START_Y+y,worldZ:z,blockName,facing:facingDirection,cmd,auto};
         const subY=Math.floor(b.worldY/16);
         if(!subChunkMap.has(subY))subChunkMap.set(subY,[]);
         subChunkMap.get(subY).push(b);

@@ -792,6 +792,44 @@ function parseCBND(arrayBuffer){
     return{notes:allNotes,songLength,tempo,loop};
 }
 
+// Q 命令方块几何。按需计算相对坐标，导出器可以先检查高度，无需复制整条指令链。
+const BE_FACING=Object.freeze({down:0,up:1,north:2,south:3,west:4,east:5});
+function buildCommandLayout({resetCmd,cycleCmd,chainCmds},{layout='default',format='structure'}={}){
+    const world=format==='mcworld';
+    const width=world?16:8,perLayer=width*width;
+    const total=2+chainCmds.length;
+    const size=layout==='vertical'?[1,total,1]:layout==='horizontal'?[1,1,total]:
+        [width,Math.ceil(total/perLayer),width];
+    function position(i){
+        if(layout==='vertical')return {x:0,y:i,z:0};
+        if(layout==='horizontal')return {x:0,y:0,z:i};
+        const y=Math.floor(i/perLayer),row=Math.floor(i%perLayer/width),col=i%width;
+        return {x:row%2?width-1-col:col,y,z:y%2?width-1-row:row};
+    }
+    function direction(a,b){
+        if(b.y!==a.y)return b.y>a.y?'up':'down';
+        if(b.x!==a.x)return b.x>a.x?'east':'west';
+        return b.z>a.z?'south':'north';
+    }
+    function facingAt(i,p){
+        if(layout==='vertical')return 'up';
+        if(layout==='horizontal')return 'south';
+        // 恰好占满最后一层时，原版结构朝上，世界存档沿用上一块的朝向。
+        const last=i===total-1;
+        if((i+1)%perLayer===0&&(!last||!world))return 'up';
+        return last?direction(position(i-1),p):direction(p,position(i+1));
+    }
+    function blockAt(i){
+        if(!Number.isInteger(i)||i<0||i>=total)throw new RangeError('Command block index out of range');
+        const p=position(i),facing=facingAt(i,p);
+        const blockName=i===0?'minecraft:command_block':
+            i===1?'minecraft:repeating_command_block':'minecraft:chain_command_block';
+        const cmd=i===0?resetCmd:i===1?cycleCmd:chainCmds[i-2].cmd;
+        return {...p,blockName,cmd,auto:i>=2?1:0,facing,facingDirection:BE_FACING[facing]};
+    }
+    return {size,total,blockAt};
+}
+
 // T.3.1 NBS 编码
 const NBS_SOUND_TO_INSTRUMENT=(function(){
     const m={};
@@ -1460,6 +1498,7 @@ var CBNoteCore=Object.freeze({
     parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
-    indexNotesByTick,indexCommandsByTick,buildRedstoneLayout,previewNoteParams,buildWAVFile
+    indexNotesByTick,indexCommandsByTick,buildCommandLayout,buildRedstoneLayout,
+    previewNoteParams,buildWAVFile
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;

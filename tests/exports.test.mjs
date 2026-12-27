@@ -120,6 +120,23 @@ async function collect(session,file) {
             assert.ok(je.includes('minecraft:note_block')&&be.includes('Music')&&db.includes('Music'));
             for (const body of [je,be,db]) assert.ok(body.includes('Export time'));
         }
+        // 加上重置与循环方块后，恰好填满一层或刚跨到下一层。
+        await page.selectOption('#octaveShift','0');
+        for (const count of [62,63,254,255]) {
+            const grid=Array.from({length:count},(_,i)=>({
+                tick:i,key:42+i%25,instrument:Math.floor(i/25),velocity:100
+            }));
+            const buffer=Buffer.from(core.buildNBSFile(grid,count,20,null,'Grid','').bytes);
+            await page.setInputFiles('#fileInput',{name:'grid.nbs',mimeType:'application/octet-stream',buffer});
+            await page.waitForFunction(n=>currentFileType==='nbs'&&lastChainCmds.length===n,count);
+            const types=count<64?['structure_java','structure_be']:['mcworld'];
+            for (const type of types) {
+                const target=await expected(type==='structure_java'?'java':'bedrock');
+                assert.equal(target.length,count+2);
+                verifyCommands(await add(type,'grid-'+count),type,target);
+            }
+        }
+        await page.selectOption('#octaveShift','1');
         // 重命名确实改变了 Java 分段，检查文件内而非仅检查页面缓存。
         await rename(page,'abcdefghijklmnop');
         await page.setInputFiles('#fileInput',{name:'long.mid',mimeType:'audio/midi',buffer:pulses(800)});
