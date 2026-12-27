@@ -396,13 +396,13 @@ function parseNBS(arrayBuffer){
 }
 // D 乐器映射常量
 // D.1 GM 到 MC 映射
-const GM_TO_MINECRAFT=[0,15,15,15,0,0,5,14,7,7,7,10,10,9,7,5,6,10,6,6,6,6,6,6,5,5,0,5,1,12,12,5,1,1,1,1,5,5,1,15,6,6,6,6,6,1,0,3,6,6,6,6,6,6,6,3,6,6,6,12,6,12,12,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,13,6,6,6,5,6,6,1,7,6,6,6,6,6,6,8,8,6,8,5,15,6,6,5,14,14,14,5,10,6,6,6,8,11,10,9,2,3,3,8,4,6,8,6,7,2,3,3];
-const GM_OCTAVE_OFFSET=[0,0,0,0,0,0,12,0,-24,-24,-24,0,0,-24,-24,12,-12,0,-12,-12,-12,-12,-12,-12,12,12,0,12,24,24,24,36,24,24,24,24,12,12,24,0,-12,-12,-12,-12,-12,24,0,0,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,24,-12,24,24,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,0,-12,-12,-12,12,-12,-12,24,-24,-12,-12,-12,-12,-12,-12,-24,-24,-12,-24,12,0,-12,-12,12,0,0,0,12,0,-12,-12,-12,-24,-12,0,-24,0,0,0,-24,12,-12,-24,12,24,0,0,0];
-const DRUM_TO_MINECRAFT={24:13,25:3,26:4,27:3,28:3,29:4,30:4,31:4,32:4,33:4,34:8,35:2,36:2,37:4,38:3,39:4,40:3,41:2,42:3,43:2,44:3,45:2,46:3,47:2,48:2,49:3,50:2,51:3,52:3,53:3,54:4,55:3,56:11,57:3,58:4,59:3,60:4,61:4,62:4,63:2,64:2,65:3,66:3,67:9,68:9,69:4,70:4,71:6,72:6,73:4,74:4,75:4,76:4,77:4,78:12,79:12,80:4,81:8,82:3,83:8,84:8,85:4,86:2,87:2};
-const DRUM_PITCH_OFFSET={24:39,25:8,26:25,27:18,28:27,29:16,30:13,31:9,32:6,33:2,34:17,35:10,36:6,37:6,38:8,39:6,40:4,41:6,42:22,43:13,44:22,45:15,46:18,47:20,48:23,49:17,50:23,51:24,52:8,53:13,54:18,55:18,56:5,57:13,58:2,59:13,60:9,61:2,62:8,63:22,64:15,65:13,66:8,67:12,68:5,69:20,70:23,71:34,72:33,73:17,74:11,75:18,76:10,77:5,78:25,79:26,80:16,81:19,82:22,83:6,84:15,85:21,86:14,87:7};
-const INSTRUMENT_SOUND_MAP={0:"harp",1:"bass",2:"bd",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"};
-const PERCUSSION_INSTRUMENTS=[2,3,4];
-const JAVA_SOUND_MAP={0:"harp",1:"bass",2:"basedrum",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"};
+const GM_TO_MINECRAFT=Object.freeze([0,15,15,15,0,0,5,14,7,7,7,10,10,9,7,5,6,10,6,6,6,6,6,6,5,5,0,5,1,12,12,5,1,1,1,1,5,5,1,15,6,6,6,6,6,1,0,3,6,6,6,6,6,6,6,3,6,6,6,12,6,12,12,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,13,6,6,6,5,6,6,1,7,6,6,6,6,6,6,8,8,6,8,5,15,6,6,5,14,14,14,5,10,6,6,6,8,11,10,9,2,3,3,8,4,6,8,6,7,2,3,3]);
+const GM_OCTAVE_OFFSET=Object.freeze([0,0,0,0,0,0,12,0,-24,-24,-24,0,0,-24,-24,12,-12,0,-12,-12,-12,-12,-12,-12,12,12,0,12,24,24,24,36,24,24,24,24,12,12,24,0,-12,-12,-12,-12,-12,24,0,0,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,24,-12,24,24,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,-12,0,-12,-12,-12,12,-12,-12,24,-24,-12,-12,-12,-12,-12,-12,-24,-24,-12,-24,12,0,-12,-12,12,0,0,0,12,0,-12,-12,-12,-24,-12,0,-24,0,0,0,-24,12,-12,-24,12,24,0,0,0]);
+const DRUM_TO_MINECRAFT=Object.freeze({24:13,25:3,26:4,27:3,28:3,29:4,30:4,31:4,32:4,33:4,34:8,35:2,36:2,37:4,38:3,39:4,40:3,41:2,42:3,43:2,44:3,45:2,46:3,47:2,48:2,49:3,50:2,51:3,52:3,53:3,54:4,55:3,56:11,57:3,58:4,59:3,60:4,61:4,62:4,63:2,64:2,65:3,66:3,67:9,68:9,69:4,70:4,71:6,72:6,73:4,74:4,75:4,76:4,77:4,78:12,79:12,80:4,81:8,82:3,83:8,84:8,85:4,86:2,87:2});
+const DRUM_PITCH_OFFSET=Object.freeze({24:39,25:8,26:25,27:18,28:27,29:16,30:13,31:9,32:6,33:2,34:17,35:10,36:6,37:6,38:8,39:6,40:4,41:6,42:22,43:13,44:22,45:15,46:18,47:20,48:23,49:17,50:23,51:24,52:8,53:13,54:18,55:18,56:5,57:13,58:2,59:13,60:9,61:2,62:8,63:22,64:15,65:13,66:8,67:12,68:5,69:20,70:23,71:34,72:33,73:17,74:11,75:18,76:10,77:5,78:25,79:26,80:16,81:19,82:22,83:6,84:15,85:21,86:14,87:7});
+const INSTRUMENT_SOUND_MAP=Object.freeze({0:"harp",1:"bass",2:"bd",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"});
+const PERCUSSION_INSTRUMENTS=Object.freeze([2,3,4]);
+const JAVA_SOUND_MAP=Object.freeze({0:"harp",1:"bass",2:"basedrum",3:"snare",4:"hat",5:"guitar",6:"flute",7:"bell",8:"chime",9:"xylophone",10:"iron_xylophone",11:"cow_bell",12:"didgeridoo",13:"bit",14:"banjo",15:"pling"});
 const JAVA_KEY_MIN=42;
 const JAVA_KEY_MAX=66;
 function getSoundFileName(instrumentId,harpOnly){return INSTRUMENT_SOUND_MAP[effectiveInstrument(instrumentId,harpOnly)]||"harp";}
@@ -460,7 +460,7 @@ function sanitizeScoreboardName(value){
     const v=String(value==null?'':value).trim().replace(/[^A-Za-z0-9_.+-]/g,'').substring(0,16);
     return v||'t';
 }
-function sanitizeCustomSound(value){return value.replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
+function sanitizeCustomSound(value){return String(value??'').replace(/[^a-zA-Z0-9.]/g,'').substring(0,64);}
 function scoreboardCommands(value){
     const name=sanitizeScoreboardName(value);
     return {
@@ -612,27 +612,37 @@ function generateJavaCommands(groups,octaveShift,harpOnly,enableVelocity,options
 
 // 同一份预处理结果可以直接用于试听、瀑布图和多次指令生成。
 // 基岩版保留音高，移调通过 pitch 体现。Java 版先折入音域，再按折叠后的音高分组。
-function prepareNotes(notes,{platform='bedrock',octaveShift=0}={}){
+function prepareNotes(notes,{platform='bedrock',octaveShift=0}={},previous){
     const java=platform==='java';
+    // 可选的上次结果由调用方持有。只读源数组相同才可复用，核心不留跨曲谱缓存。
+    if(previous&&previous.sourceNotes===notes&&previous.platform===platform){
+        if(previous.octaveShift===octaveShift)return previous;
+        if(!java)return {...previous,octaveShift,effectiveOctaveShift:octaveShift};
+    }
     const previewNotes=java?notes.map(n=>({
         tick:n.tick,instrument:n.instrument,
         key:foldKeyIntoRange(n.key+octaveShift*12,JAVA_KEY_MIN,JAVA_KEY_MAX),
         velocity:n.velocity,panning:n.panning,pitch:n.pitch
     })):notes;
     return {
-        platform,previewNotes,effectiveOctaveShift:java?0:octaveShift,
+        sourceNotes:notes,platform,octaveShift,previewNotes,effectiveOctaveShift:java?0:octaveShift,
         groups:groupNotesByInstrumentAndPitch(previewNotes)
     };
 }
+// 已预处理的分组固定了平台和移调。改变这两项时，请将上次结果交给 compileScore。
 function compilePrepared(prepared,options={}){
     const {platform,groups,effectiveOctaveShift}=prepared;
+    if((options.platform!==undefined&&options.platform!==platform)||
+       (options.octaveShift!==undefined&&options.octaveShift!==prepared.octaveShift)){
+        throw new TypeError('Platform or octave changed. Use compileScore with the original notes.');
+    }
     const {soundMode='multi',customSoundKey,enableVelocity=false}=options;
     const harpOnly=soundMode==='harp'||soundMode==='custom';
     if(platform==='java')return generateJavaCommands(groups,effectiveOctaveShift,harpOnly,enableVelocity,options);
     return generateCommands(groups,effectiveOctaveShift,harpOnly,soundMode==='custom'?customSoundKey:null,enableVelocity,options);
 }
-function compileScore(notes,options={}){
-    const prepared=prepareNotes(notes,options);
+function compileScore(notes,options={},previous){
+    const prepared=prepareNotes(notes,options,previous);
     return {prepared,...compilePrepared(prepared,options)};
 }
 
@@ -657,7 +667,7 @@ function indexCommandsByTick(chainCmds){
 }
 
 // N.1 CBND 乐器顺序
-const CBND_INSTRUMENT_ORDER=['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling'];
+const CBND_INSTRUMENT_ORDER=Object.freeze(['harp','bass','bd','snare','hat','guitar','flute','bell','chime','xylophone','iron_xylophone','cow_bell','didgeridoo','bit','banjo','pling']);
 function getCBNDInstrumentId(instrumentName){const idx=CBND_INSTRUMENT_ORDER.indexOf(instrumentName);return idx===-1?0:idx;}
 // N.2 位写入器
 class BitWriter{
@@ -786,7 +796,7 @@ function parseCBND(arrayBuffer){
 const NBS_SOUND_TO_INSTRUMENT=(function(){
     const m={};
     for(const[id,name]of Object.entries(INSTRUMENT_SOUND_MAP))m[name]=+id;
-    return m;
+    return Object.freeze(m);
 })();
 function buildNBSFile(notes,songLength,tempoValue,loopInfo,songName,songAuthor,harpOnly=false,octaveShift=0){
     const bytes=[];
@@ -961,7 +971,7 @@ async function buildWAVFile(notes,samples,options={}){
 }
 
 // V 红石布局。几何计算仅依赖原始音符与显式配置。
-const RS_INS_JAVA_NAMES=Object.values(JAVA_SOUND_MAP);
+const RS_INS_JAVA_NAMES=Object.freeze(Object.values(JAVA_SOUND_MAP));
 const RS_KEY_MIN=42,RS_KEY_MAX=66;
 const RS_MAX_DELAY=4;
 const RS_ROW_STRIDE=3;
@@ -1007,7 +1017,7 @@ function rsNormalizeStyle(v){
 }
 const RS_NBS_LAYER_H=3;
 const RS_NBS_BASE_H=4;
-const RS_NBS_REPEATER_DIR=['south','west','north','east'];
+const RS_NBS_REPEATER_DIR=Object.freeze(['south','west','north','east']);
 // 两种样式按相同规则移调、选择乐器并合并红石 tick。
 function groupRedstoneNotes(notes,opt){
     const shift=(opt.octaveShift||0)*12;
@@ -1448,7 +1458,7 @@ function buildRedstoneLayout(notes,options){
 
 var CBNoteCore=Object.freeze({
     parseScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
-    prepareNotes,compilePrepared,compileScore,scoreboardCommands,
+    prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
     indexNotesByTick,indexCommandsByTick,buildRedstoneLayout,previewNoteParams,buildWAVFile
 });

@@ -201,3 +201,26 @@ test('试听、WAV 和 NBS 使用同一移调和音色，不需要 Web Audio 或
     await assert.rejects(core.buildWAVFile(notes,samples),{code:'WAV_EMPTY'});
     await assert.rejects(core.buildWAVFile(notes,samples,{...options,songLength:40000001}),{code:'WAV_TOO_LONG'});
 });
+
+test('预处理复用由核心决定，调用者可传入上次只读结果，无跨文件或平台串用', () => {
+    const notes=frozen(noteSet);
+    const first=frozen(core.compileScore(notes).prepared);
+    const changed=core.compileScore(notes,{scoreboardName:'new',enableVelocity:true},first);
+    assert.equal(changed.prepared,first);
+    const shifted=core.compileScore(notes,{octaveShift:1},first);
+    assert.equal(shifted.prepared.groups,first.groups);
+    assert.equal(shifted.prepared.previewNotes,notes);
+    assert.equal(shifted.chainCmds[0].pitch,'2.000000');
+    assert.deepEqual(shifted,core.compileScore(notes,{octaveShift:1}));
+    const java=core.compileScore(notes,{platform:'java',octaveShift:1},shifted.prepared);
+    assert.notEqual(java.prepared.groups,first.groups);
+    assert.equal(java.prepared.previewNotes[0].key,66);
+    assert.deepEqual(java,core.compileScore(notes,{platform:'java',octaveShift:1}));
+    const down=core.compileScore(notes,{platform:'java',octaveShift:-1},java.prepared);
+    assert.notEqual(down.prepared.previewNotes,java.prepared.previewNotes);
+    assert.equal(down.prepared.previewNotes[0].key,42);
+    assert.equal(core.compileScore(notes,{platform:'java',octaveShift:-1,loop},down.prepared).prepared,down.prepared);
+    assert.notEqual(core.compileScore([...notes],{},first).prepared.groups,first.groups);
+    assert.throws(()=>core.compilePrepared(first,{platform:'java'}),/compileScore/);
+    assert.throws(()=>core.compilePrepared(first,{octaveShift:1}),/compileScore/);
+});

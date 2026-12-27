@@ -1759,18 +1759,14 @@ function updateRenderAndRestoreState(){
     if(!lastCompilation||lastCompilation.notes!==currentNotes){
         return renderScore(currentNotes,previewSongLength,currentSongName,previewTimePerTick,options);
     }
-    const previous=lastCompilation.options;
-    const shiftChanged=options.octaveShift!==previous.octaveShift;
-    const remap=options.platform!==previous.platform||(options.platform==='java'&&shiftChanged);
-    let prepared=lastCompilation.prepared;
-    if(remap)prepared=prepareNotes(currentNotes,options);
-    else if(shiftChanged)prepared={...prepared,effectiveOctaveShift:options.octaveShift};
-    const result=compilePrepared(prepared,options);
-    lastCompilation={...lastCompilation,options,prepared,alternate:null};
+    const {options:previous,prepared}=lastCompilation;
+    const result=compileScore(currentNotes,options,prepared);
+    lastCompilation={...lastCompilation,options,prepared:result.prepared,alternate:null};
     applyCompiledCommands(result,false);
     updateBlockLayoutHint();
-    if(remap||shiftChanged||options.soundMode!==previous.soundMode)wavProgressReset();
-    if(shiftChanged||options.soundMode!==previous.soundMode)updateRedstoneInfo();
+    const soundChanged=options.soundMode!==previous.soundMode;
+    if(result.prepared!==prepared||soundChanged)wavProgressReset();
+    if(options.octaveShift!==previous.octaveShift||soundChanged)updateRedstoneInfo();
 }
 // J 事件绑定
 // J.1 文件选择
@@ -4016,7 +4012,7 @@ document.addEventListener('pointerdown',function(e){
 // T.1 按目标平台在后台生成指令（不影响页面已渲染数据）
 function generateChainCmdsForPlatform(targetPlatform,options=readCommandOptions(targetPlatform)){
     if(!currentNotes.length)return [];
-    return compileScore(currentNotes,options).chainCmds;
+    return compileScore(currentNotes,{...options,platform:targetPlatform||options.platform}).chainCmds;
 }
 // T.2 预览与最近一次跨平台导出各保留一份只读指令，按曲谱引用及全部参数校验。
 function matchesCompilation(snapshot,notes,options){

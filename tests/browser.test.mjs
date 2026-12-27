@@ -366,9 +366,11 @@ for (const file of ['dev.html','index.html']) {
                 const visible=getExportData(platform);
                 const cross=getExportData(target);
                 const expected=compileScore(currentNotes,readCommandOptions(target));
+                const legacy=generateChainCmdsForPlatform(target);
+                const override=generateChainCmdsForPlatform(target,readCommandOptions(platform));
                 return {
                     reused:visible.chainCmds===before, untouched:before===lastChainCmds,
-                    match:JSON.stringify(cross.chainCmds)===JSON.stringify(expected.chainCmds),
+                    match:[legacy,override,cross.chainCmds].every(cmds=>JSON.stringify(cmds)===JSON.stringify(expected.chainCmds)),
                     current:visible.chainCmds.map(c=>c.cmd), target:cross.chainCmds.map(c=>c.cmd),
                     name:cross.name,cycle:cross.cycleCmd
                 };
