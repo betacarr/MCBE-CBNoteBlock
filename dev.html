@@ -4695,33 +4695,28 @@ function apiLoadConfig(){
         localStorage.removeItem('cbnd_api_base');
     }catch(_){}
 }
-async function apiFetch(path,opts,timeoutMs){
+async function apiFetch(path,opts,timeoutMs,read){
     const ms=timeoutMs||API_REQ_TIMEOUT_MS;
     const url=apiBase.replace(/\/+$/,'')+path;
     const init=Object.assign({cache:'no-store'},opts||{});
-    const hasAbort=(typeof AbortController!=='undefined');
-    if(hasAbort){
-        const ctrl=new AbortController();
-        init.signal=ctrl.signal;
-        const timer=setTimeout(function(){try{ctrl.abort();}catch(_){}} ,ms);
-        try{
-            return await fetch(url,init);
-        }finally{
-            clearTimeout(timer);
-        }
-    }
-    let timer=null;
-    const timeoutPromise=new Promise(function(_,reject){
-        timer=setTimeout(function(){
-            const e=new Error(t("64eb")+ms+'ms）');
-            e.name='TimeoutError';
-            reject(e);
-        },ms);
+    const signal=init.signal;
+    if(signal?.aborted)throw new DOMException('Cancelled','AbortError');
+    const ctrl=typeof AbortController==='undefined'?null:new AbortController();
+    if(ctrl)init.signal=ctrl.signal;
+    let timer,cancel;
+    // 外部取消和超时有不同语义。先结束等待，再通知底层请求，避免两者都变成 AbortError。
+    const limit=new Promise((_,reject)=>{
+        const stop=error=>{reject(error);ctrl?.abort();};
+        cancel=()=>stop(new DOMException('Cancelled','AbortError'));
+        signal?.addEventListener('abort',cancel,{once:true});
+        timer=setTimeout(()=>stop(new DOMException(t("64eb")+ms+'ms）','TimeoutError')),ms);
     });
     try{
-        return await Promise.race([fetch(url,init),timeoutPromise]);
+        const response=Promise.resolve(fetch(url,init));
+        return await Promise.race([read?response.then(read):response,limit]);
     }finally{
-        if(timer)clearTimeout(timer);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',cancel);
     }
 }
 let apiHealthCount=null;
@@ -5216,8 +5211,9 @@ function apiToggleSortBar(){
     bar.style.display=apiMode?'flex':'none';
 }
 // 只有实际换曲才重置草稿，不监听文件选择、统计区重绘或 MIDI 重新对齐。
-function apiOnFileLoaded(){
-    const name=originalFileName.trim();
+function apiOnFileLoaded(event){
+    apiCancelUpload();
+    const name=event.detail.name.trim();
     document.getElementById('apiUploadName').value=/^\d+$/.test(name)?'':name;
     document.getElementById('apiUploadStatus').textContent='';
     apiResetRights();
@@ -5459,11 +5455,46 @@ function apiSha256HexFallback(bytes){
     }
     return H.map(x=>x.toString(16).padStart(8,'0')).join('');
 }
-async function apiUploadCurrentSong(){
+// 预检和投稿都要在超时范围内读完正文，非 2xx 响应同样可能有明确结论。
+async function apiReadUploadResponse(response){
+    let body=null;
+    try{body=await response.json();}
+    catch(e){if(e?.name==='AbortError')throw e;}
+    return {ok:response.ok,status:response.status,body};
+}
+// 查重结论可能在成功正文中，也可能在 HTTP 409 的错误码或消息中。
+function apiPrecheckWarning(body){
+    const err=body?.error;
+    const codes=[err?.code,err?.message,err,body?.code,body?.message,body?.serverMessage];
+    if(codes.includes('CLIENT_ABORTED'))return t("9494");
+    if(codes.includes('DUPLICATE_IN_REVIEW'))return t("0288");
+    if(body?.exists===true||body?.exists===1)return body.where==='review'?t("0288"):t("0fd0");
+    if(codes.includes('DUPLICATE_IN_LIBRARY'))return t("0fd0");
+    if(codes.includes('DUPLICATE'))return t("af82");
+    return '';
+}
+let apiActiveUpload=null;
+function apiCancelUpload(){
+    const upload=apiActiveUpload;
+    if(!upload)return;
+    apiActiveUpload=null;
+    upload.ctrl?.abort();
+    document.getElementById('apiUploadBtn').disabled=false;
+    if(upload.file===currentFile)document.getElementById('apiUploadStatus').textContent=t("9494");
+}
+async function apiUploadCurrentSong({signal}={}){
+    if(apiActiveUpload||signal?.aborted)return;
+    const upload={file:currentFile,ctrl:typeof AbortController==='undefined'?null:new AbortController()};
+    const isCurrent=()=>apiActiveUpload===upload&&currentFile===upload.file;
+    const cancel=()=>{if(isCurrent())apiCancelUpload();};
+    apiActiveUpload=upload;
+    const btn=document.getElementById('apiUploadBtn');
+    btn.disabled=true;
+    signal?.addEventListener('abort',cancel,{once:true});
     const statusEl=document.getElementById('apiUploadStatus');
     const setStatus=(html)=>{if(statusEl)statusEl.innerHTML=html;};
     try{
-        if(!currentNotes||currentNotes.length===0){throw new Error(t("4704"));}
+        if(currentFileOrigin!=='local'||!currentNotes.length)throw new Error(t("4704"));
         setStatus('<span style="color:var(--text-muted);">'+t("6b7b")+'</span>');
         let binary;
         try{
@@ -5487,27 +5518,29 @@ async function apiUploadCurrentSong(){
         // W.5 上传前预检：本地算 sha256 先问服务端
         setStatus('<span style="color:var(--text-muted);">'+t("3324")+'</span>');
         let digest=null;
+        let warning='';
         try{
             digest=await apiSha256Hex(binary);
-            const qr=await apiFetch('/api/upload/check?sha256='+digest,null,8000);
-            if(qr.ok){
-                const qj=await qr.json();
-                if(qj&&qj.ok&&qj.exists){
-                    const dupMsg = qj.where === 'review'
-                        ? t("0288")
-                        : (API_ERR_TEXT[qj.message] || t("0fd0"));
-                    setStatus('<span style="color:var(--text-warning,#e0a80d);">'
-                        +escapeHtml(dupMsg)
-                        +'</span>');
-                    showToast(dupMsg,'warn');
-                    return;
-                }
-            }
-        }catch(_e){
+            if(!isCurrent())return;
+            const check=await apiFetch('/api/upload/check?sha256='+digest,{signal:upload.ctrl?.signal},
+                API_REQ_TIMEOUT_MS,apiReadUploadResponse);
+            warning=apiPrecheckWarning(check.body);
+            if(check.ok&&!check.body)digest=null;
+        }catch(e){
+            if(!isCurrent())return;
+            if(e?.name==='AbortError'||e?.kind==='cancelled'||e?.code==='CLIENT_ABORTED'){cancel();return;}
+            warning=apiPrecheckWarning(e);
+            // 与原版一致，服务不可用或超时时允许一次正常投稿，POST 自身不重试。
             digest=null;
         }
+        if(!isCurrent())return;
+        if(warning){
+            setStatus('<span style="color:var(--text-warning,#e0a80d);">'+escapeHtml(warning)+'</span>');
+            showToast(warning,'warn');
+            return;
+        }
         setStatus('<span style="color:var(--text-muted);">'+t("24c3",{kb:Math.round(binary.length/1024)})+'</span>');
-        let r;
+        let result;
         try{
             const upHeaders={'Content-Type':'application/octet-stream'};
             if(digest)upHeaders['X-Content-Sha256']=digest;
@@ -5515,20 +5548,20 @@ async function apiUploadCurrentSong(){
                 +'&sourceType='+rights.sourceType
                 +'&licenseType='+rights.licenseType;
             if(rights.source)upUrl+='&source='+encodeURIComponent(rights.source);
-            r=await apiFetch(upUrl,{
+            result=await apiFetch(upUrl,{
+                signal:upload.ctrl?.signal,
                 method:'POST',
                 headers:upHeaders,
                 body:binary
-            },30000);
+            },30000,apiReadUploadResponse);
         }catch(e){
-            const m=(e&&e.name==='AbortError')?t("d40b"):String((e&&e.message)||e);
+            if(e?.name==='AbortError'){cancel();return;}
+            const m=e?.name==='TimeoutError'?t("d40b"):String(e?.message||e);
             throw new Error(t("1ea3")+m);
         }
-        let j=null;
-        try{j=await r.json();}catch(_){}
-        if(!r.ok||!j||j.ok!==true){
-            throw new Error(apiErrDescribe(j&&j.error,r.status));
-        }
+        if(!isCurrent())return;
+        const j=result.body;
+        if(!result.ok||j?.ok!==true)throw new Error(apiErrDescribe(j?.error,result.status));
         const pending = (j.status==='pending');
         const songName2 = j.name || songName;
         if(pending){
@@ -5548,11 +5581,18 @@ async function apiUploadCurrentSong(){
             }catch(_){}
         }
     }catch(e){
+        if(!isCurrent())return;
         const raw=String((e&&e.message)||e);
         const dead=isApiUnreachable(e);
         const shown=e&&e.rights?raw:t("e9f8",{reason:raw});
         setStatus('<span style="color:var(--text-error);">'+escapeHtml(shown)+'</span>');
         showToast(dead?API_DEAD_MSG:shown,'error');
+    }finally{
+        signal?.removeEventListener('abort',cancel);
+        if(apiActiveUpload===upload){
+            apiActiveUpload=null;
+            btn.disabled=false;
+        }
     }
 }
 </script>

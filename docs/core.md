@@ -119,6 +119,19 @@ try {
 
 成功换曲在 `window` 触发一次 `cbnote:file-loaded`，`event.detail` 为 `{origin, name, id}`，其中 `name` 已去掉文件后缀。监听者据此更新投稿名称、来源和授权草稿。`processMidi(buffer, enableSnap)` 对同一缓冲区重新对齐时保留文件身份、分享信息和草稿，不发换曲事件。
 
+## 投稿预检与取消
+
+原版按钮继续调用 `apiUploadCurrentSong()`。集成方也可调用 `apiUploadCurrentSong({signal: controller.signal})` 后用 `controller.abort()` 中止，或调用 `apiCancelUpload()` 取消当前操作。一次只接受一个本地文件投稿。开始时固定文件身份、名称、授权、来源和 CBND 字节。成功换曲会取消旧操作，同一缓冲区重新作为新文件导入也会换身份。导入失败不影响当前操作。
+
+| 预检结果 | 页面处理 |
+| --- | --- |
+| `exists: true` 或 `1`，或 `DUPLICATE`、`DUPLICATE_IN_LIBRARY`、`DUPLICATE_IN_REVIEW` | 成功响应和 HTTP 409 等错误响应均读取正文。显示重复或待审提示，保留草稿，不发 POST。 |
+| `CLIENT_ABORTED`、`AbortError`、主动取消或成功换曲 | 停止等待，禁止后续上传和旧状态回写。 |
+| 明确未重复、预检服务不可用、网络错误或超时 | 保留原版尽力预检策略，可发送一次 POST。HTTP 错误未报告重复时沿用本地摘要，网络异常或超时则省略摘要头。 |
+| POST 已发出后超时、取消或切换文件 | 不重试。已发出的请求可能已到达服务端，客户端只能停止等待并阻止结果覆盖新草稿。 |
+
+内部 `apiFetch(path, opts, timeoutMs, read?)` 接受 `opts.signal`。可选 `read(response)` 让预检和上传的正文读取也受同一超时约束。原来的三个参数调用仍返回 `Response`。预检和上传的 URL、文件格式、查询参数及请求头名称不变。整合曲库客户端时只保留一套查重与上传流程，继续校验当前文件和操作身份。
+
 ## 刷新和缓存的边界
 
 调用者持有缓存。核心可以连续处理多首曲谱，不读取上一首的参数。**已经用于计算的音符、循环、分组和指令按只读数据使用。** 编辑时创建新数组和新的已变更对象。只改数组元素而沿用同一数组引用会导致缓存失效判断不准确。
