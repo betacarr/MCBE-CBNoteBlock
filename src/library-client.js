@@ -68,6 +68,10 @@ const CBNoteLibrary = (() => {
 
     // Chrome's Response.json() can replace a stream's AbortError with TypeError.
     // Read the original stream once so explicit cancellation survives preflight.
+    const DUPLICATES = ['DUPLICATE', 'DUPLICATE_IN_LIBRARY', 'DUPLICATE_IN_REVIEW'];
+    function stopCode(value) {
+        return value === 'CLIENT_ABORTED' || DUPLICATES.includes(value);
+    }
     async function readJSON(response) {
         if (!response.body?.getReader || Object.hasOwn(response, 'json')) return response.json();
         const reader = response.body.getReader();
@@ -76,7 +80,11 @@ const CBNoteLibrary = (() => {
         try {
             for (;;) {
                 const { done, value } = await reader.read();
-                if (done) return JSON.parse(text + decoder.decode());
+                if (done) {
+                    text = (text + decoder.decode()).trim();
+                    // 兼容少数预检接口以纯文本返回的明确拒绝码。其他正文仍须是 JSON。
+                    return stopCode(text) ? text : JSON.parse(text);
+                }
                 text += decoder.decode(value, { stream: true });
             }
         } finally {
@@ -104,13 +112,14 @@ const CBNoteLibrary = (() => {
                 throw new LibraryError(kind, { status, cause });
             }
         }
+        if (stopCode(body)) throw new LibraryError(response.ok ? 'api' : 'http', { status, code: body });
         if (!response.ok || (body && body.ok === false)) {
             const envelope = isRecord(body) ? body : {};
             const error = isRecord(envelope.error) ? envelope.error : {};
             // 保留嵌套错误字段，兼容顶层 code 和字符串形式的 error。
             throw new LibraryError(response.ok ? 'api' : 'http', {
                 status, code: error.code ?? envelope.code,
-                message: error.message ?? (typeof envelope.error === 'string' ? envelope.error : undefined),
+                message: error.message ?? (typeof envelope.error === 'string' ? envelope.error : envelope.message),
                 detail: error.detail
             });
         }
@@ -200,6 +209,7 @@ const CBNoteLibrary = (() => {
         expect(typeof item.name === 'string' || (fallbackId != null && item.name == null));
         return Object.freeze({
             id, name: item.name || '', type: 'cbnd',
+            ...(item.hasCover === true ? { hasCover: true } : {}),
             durationSec: item.sec, instrumentGroups: item.group ?? 0, tempo: item.tempo ?? 20,
             supportsLoop: item.loop === true, downloads: item.downloads || 0,
             geo: item.geo || '', source: String(item.source ?? ''),
@@ -449,6 +459,10 @@ const CBNoteLibrary = (() => {
             const body = await json('/api/song/' + encodeURIComponent(id), { signal });
             return song(body.data, id);
         }
+        function coverUrl(id) {
+            check(validId(id), 'BAD_ID');
+            return baseUrl + '/api/song/' + encodeURIComponent(id) + '/cover';
+        }
         async function download(id, { signal } = {}) {
             check(validId(id), 'BAD_ID');
             const buffer = await request('/api/download/' + encodeURIComponent(id),
@@ -489,8 +503,7 @@ const CBNoteLibrary = (() => {
                     detail: failure?.detail, cause: failure
                 });
             }
-            const codes = ['DUPLICATE', 'DUPLICATE_IN_LIBRARY', 'DUPLICATE_IN_REVIEW'];
-            const message = fields.find(value => codes.includes(value));
+            const message = fields.find(value => DUPLICATES.includes(value));
             if (message) return { exists: true, where: message === 'DUPLICATE_IN_REVIEW' ? 'review' : 'library', message };
             if (failure) throw failure;
             expect(typeof body.exists === 'boolean' || body.exists === 1 || body.exists === 0);
@@ -498,20 +511,25 @@ const CBNoteLibrary = (() => {
         }
 
         let submitting = null;
-        async function submit({ name, bytes, ...fields }, { signal, rights, onUploading } = {}) {
-            check(!submitting || submitting.signal?.aborted, 'UPLOAD_IN_PROGRESS');
+        async function submit({ name, bytes, ...fields }, { signal, rights, onUploading, isCurrent } = {}) {
+            check(!submitting || submitting.signal?.aborted || submitting.isCurrent?.() === false, 'UPLOAD_IN_PROGRESS');
+            function assertCurrent() {
+                cancelled(signal);
+                if (isCurrent && !isCurrent()) throw new LibraryError('cancelled');
+            }
             check(typeof name === 'string' && name.trim(), 'MISSING_NAME');
             check(bytes instanceof Uint8Array && bytes.length > 0, 'EMPTY_BODY');
             check(bytes.length <= MAX_BYTES, 'PAYLOAD_TOO_LARGE');
             const { sourceType, licenseType, source } = validateRights(fields, rights);
-            cancelled(signal);
-            const token = submitting = { signal };
+            assertCurrent();
+            const token = submitting = { signal, isCurrent };
             try {
                 // 保留原版尽力预检。取消或明确查重时绝不进入 POST，也不重试 POST。
                 const payload = new Uint8Array(bytes);
                 let digest;
                 try {
                     digest = await (options.digest || apiSha256Hex)(payload);
+                    assertCurrent();
                     const result = await checkUpload(digest, { signal });
                     if (result.exists) return { duplicate: true, ...result };
                 } catch (error) {
@@ -519,8 +537,9 @@ const CBNoteLibrary = (() => {
                     rethrowAbort(error); // 本地摘要操作不经过传输层。
                     if (error.kind !== 'http') digest = null;
                 }
-                cancelled(signal);
+                assertCurrent();
                 if (onUploading) onUploading();
+                assertCurrent();
                 const headers = { 'Content-Type': 'application/octet-stream' };
                 if (digest) headers['X-Content-Sha256'] = digest;
                 const path = '/api/upload?name=' + encodeURIComponent(name.trim() + '.cbnd')
@@ -538,7 +557,7 @@ const CBNoteLibrary = (() => {
                 if (submitting === token) submitting = null;
             }
         }
-        return { baseUrl, health, page, random, detail, download, announcements, quota, checkUpload, submit };
+        return { baseUrl, health, page, random, detail, coverUrl, download, announcements, quota, checkUpload, submit };
     }
 
     // 沿用项目原有摘要实现，在不提供 Web Crypto 的离线页面也能预检。

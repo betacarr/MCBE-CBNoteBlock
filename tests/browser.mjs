@@ -11,7 +11,7 @@ export async function startBrowser(useBaseline = baseline) {
     const tmp = resolve('.test-output');
     mkdirSync(tmp, { recursive:true });
     process.env.TMPDIR = tmp;
-    const root = useBaseline ? mkdtempSync(tmp + '/baseline-') : process.cwd();
+    const root = useBaseline ? mkdtempSync(tmp + '/baseline-') : resolve('classic');
     if (useBaseline) {
         for (const name of ['dev.html','index.html']) {
             writeFileSync(resolve(root, name), execFileSync('git',['show',revision + ':' + name]));

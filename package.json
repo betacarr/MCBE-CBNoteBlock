@@ -2,7 +2,7 @@
   "name": "mcbe-cbnoteblock",
   "private": true,
   "scripts": {
-    "test": "npm run build:check && npm run test:classic && npm run test:library",
+    "test": "npm run build:check && npm run test:classic && npm run test:library && npm run test:studio",
     "test:baseline": "node tests/browser.test.mjs --baseline",
     "build": "node scripts/build.mjs",
     "build:check": "node scripts/build.mjs --check",
@@ -10,7 +10,8 @@
     "test:compare": "node tests/compare.mjs && node tests/exports.test.mjs --compare",
     "bench": "node tests/bench.mjs",
     "test:classic": "node --test tests/*.test.mjs",
-    "test:library": "node --test tests/library-client.test.cjs tests/library-browser.test.cjs"
+    "test:library": "node --test tests/library-client.test.cjs tests/library-browser.test.cjs",
+    "test:studio": "python3 tests/studio.py"
   },
   "devDependencies": {
     "playwright-core": "1.64.1",

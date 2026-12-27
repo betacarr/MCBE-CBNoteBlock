@@ -157,7 +157,7 @@ test('离线双页导出文件内容与跨平台指令', async t => {
     const session = await startBrowser();
     const isolated = mkdtempSync(resolve('.test-output','single-file-'));
     try {
-        copyFileSync('index.html',resolve(isolated,'index.html'));
+        copyFileSync('classic/index.html',resolve(isolated,'index.html'));
         await t.test('不带参数打开独立发布页，关闭公告后离线载入并播放内置采样',async()=>{
             const page=await session.page(resolve(isolated,'index.html'),'');
             try {

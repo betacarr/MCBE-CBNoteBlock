@@ -11,6 +11,8 @@ after(async()=>{await browser?.close();});
 async function setup(page){
     await upload(page,pulses(6),'A.mix.mid');
     await page.evaluate(()=>{
+        apiOnline=true;
+        apiRightsLoaded=true;
         window.el=id=>document.getElementById(id);
         window.fields=()=>['apiUploadName','apiUploadSourceType','apiUploadLicenseType','apiUploadSource']
             .map(id=>el(id).value);

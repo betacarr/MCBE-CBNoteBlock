@@ -9,7 +9,7 @@ const { pathToFileURL } = require('node:url');
 const { createHash } = require('node:crypto');
 const { chromium } = require('playwright-core');
 
-const root = path.resolve(__dirname, '..');
+const root = path.resolve(__dirname, '..', 'classic');
 let browser, temp;
 before(async () => {
     temp = fs.mkdtempSync(path.join(root, '.library-test-'));

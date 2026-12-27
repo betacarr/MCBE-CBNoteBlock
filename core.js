@@ -831,10 +831,10 @@ function parseCBND(arrayBuffer){
 
 // Q 命令方块几何。按需计算相对坐标，导出器可以先检查高度，无需复制整条指令链。
 const BE_FACING=Object.freeze({down:0,up:1,north:2,south:3,west:4,east:5});
-function buildCommandLayout({resetCmd,cycleCmd,chainCmds},{layout='default',format='structure'}={}){
+function commandGeometry(count,{layout='default',format='structure'}={}){
     const world=format==='mcworld';
     const width=world?16:8,perLayer=width*width;
-    const total=2+chainCmds.length;
+    const total=2+count;
     const size=layout==='vertical'?[1,total,1]:layout==='horizontal'?[1,1,total]:
         [width,Math.ceil(total/perLayer),width];
     function position(i){
@@ -856,6 +856,11 @@ function buildCommandLayout({resetCmd,cycleCmd,chainCmds},{layout='default',form
         if((i+1)%perLayer===0&&(!last||!world))return 'up';
         return last?direction(position(i-1),p):direction(p,position(i+1));
     }
+    return {size,total,layout,layers:layout==='default'?size[1]:total,posOf:position,
+        facingAt:(i,p=position(i))=>facingAt(i,p)};
+}
+function buildCommandLayout({resetCmd,cycleCmd,chainCmds},options){
+    const {size,total,posOf:position,facingAt}=commandGeometry(chainCmds.length,options);
     function blockAt(i){
         if(!Number.isInteger(i)||i<0||i>=total)throw new RangeError('Command block index out of range');
         const p=position(i),facing=facingAt(i,p);
@@ -1105,7 +1110,9 @@ function groupRedstoneNotes(notes,opt){
         const ins=effectiveInstrument(n.instrument,opt.soundMode==='harp');
         const tick=Math.max(0,Math.round((n.tick|0)*rsPerTick));
         if(!byTick.has(tick))byTick.set(tick,[]);
-        byTick.get(tick).push({ins:Math.max(0,Math.min(15,ins|0)),note:key-RS_KEY_MIN});
+        const note={ins:Math.max(0,Math.min(15,ins|0)),note:key-RS_KEY_MIN};
+        if(opt.includeTicks)note.tick=n.tick;
+        byTick.get(tick).push(note);
         noteCount++;
     }
     return {byTick,targets:[...byTick.keys()].sort((a,b)=>a-b),noteCount};
@@ -1230,7 +1237,7 @@ function buildNbsClassicLayout(notes,opt){
                 const n=list[b*SLOTS_PER_LAYER+k];
                 if(!n)continue;
                 const p=pos[k];
-                nb(p.a,p.b,p.c,'noteblock',{ins:n.ins,note:n.note,step:a});
+                nb(p.a,p.b,p.c,'noteblock',{...n,step:a});
                 nb(p.a,p.b,p.c-1,'instrument',{ins:n.ins,step:a});
             }
         }
@@ -1480,7 +1487,7 @@ function buildRedstoneLayout(notes,options){
                     const cell=k>>1;
                     const zd=zStart+dir*cell;
                     const nx=X0+((k&1)?1:-1);
-                    put(nx,RS_POWER_Y,zd,'noteblock',{ins:n.ins,note:n.note});
+                    put(nx,RS_POWER_Y,zd,'noteblock',{...n});
                     put(nx,RS_BASE_Y,zd,'instrument',{ins:n.ins});
                 }
             }
@@ -1583,7 +1590,7 @@ var CBNoteCore=Object.freeze({
     parseScore,validateScore,parseMIDI,parseNBS,parseCBND,exportToCBND,buildNBSFile,
     prepareNotes,compilePrepared,compileScore,scoreboardCommands,sanitizeScoreboardName,sanitizeCustomSound,validateCustomSound,
     groupNotesByInstrumentAndPitch,generateCommands,generateJavaCommands,buildJavaCommand,
-    indexNotesByTick,indexCommandsByTick,buildCommandLayout,buildRedstoneLayout,
+    indexNotesByTick,indexCommandsByTick,commandGeometry,buildCommandLayout,buildRedstoneLayout,
     previewNoteParams,buildWAVFile
 });
 if(typeof module!=='undefined'&&module.exports)module.exports=CBNoteCore;
