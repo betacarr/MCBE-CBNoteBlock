@@ -381,6 +381,98 @@ test('R3-C1 预检按精确业务码区分取消、已入库和审核中重复�
     }
 });
 
+for (const [stage, status] of [['fetch'], ['成功正文', 200], ['错误正文', 409]]) {
+    test('R3-C4 预检' + stage + '原生 AbortError 终止投稿，保留原因并可手动重试', async () => {
+        for (const signal of [undefined, new AbortController().signal]) {
+            const abort = new DOMException('Mock cancelled request', 'AbortError');
+            let sending = 0;
+            const { client, calls } = fixture(({ init }, n) => {
+                if (n > 2 || init.method === 'POST') {
+                    return json(init.method === 'POST' ? { ok: true, id: 8 } : { ok: true, exists: false });
+                }
+                if (!status) throw abort;
+                return { ok: status === 200, status, async json() { throw abort; } };
+            });
+            const cancelled = error => error instanceof library.LibraryError && error.kind === 'cancelled'
+                && error.cause === abort && error.status === status && error.code === undefined;
+            await assert.rejects(client.checkUpload(digest, { signal }), cancelled);
+            const submit = () => client.submit(upload, { signal, onUploading() { sending++; } });
+            await assert.rejects(submit(), cancelled);
+            assert.equal(signal?.aborted ?? false, false);
+            assert.equal(sending, 0);
+            assert.deepEqual(calls.map(c => c.path), Array(2).fill('/api/upload/check?sha256=' + digest));
+            assert.equal((await submit()).id, 8);
+            assert.equal(sending, 1);
+            assert.deepEqual(calls.map(c => c.init.method || 'GET'), ['GET', 'GET', 'GET', 'POST']);
+        }
+    });
+}
+
+test('R3-C4 已收到部分 JSON 时中止原生流，不提交或误判为语法错误', async () => {
+    const abort = new DOMException('partial response', 'AbortError');
+    const { client, calls } = fixture(() => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{"ok":true,')); },
+        pull(controller) { controller.error(abort); }
+    })));
+    await assert.rejects(client.submit(upload), error =>
+        error.kind === 'cancelled' && error.cause === abort && error.status === 200);
+    assert.deepEqual(calls.map(c => c.path), ['/api/upload/check?sha256=' + digest]);
+});
+
+test('R3-C4 网络异常的消息文字包含 AbortError 时仍按网络失败处理', async () => {
+    const { client, calls } = fixture(({ init }) => {
+        if (init.method === 'POST') return json({ ok: true, id: 8 });
+        throw new TypeError('AbortError');
+    });
+    await assert.rejects(client.checkUpload(digest), { kind: 'network' });
+    assert.equal((await client.submit(upload)).id, 8);
+    assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
+});
+
+test('R3-C4 内部超时引发的 AbortError 仍是 timeout，预检降级只发送一次', async () => {
+    for (const body of [false, true]) {
+        const { client, calls } = fixture(({ init }) => {
+            if (init.method === 'POST') return json({ ok: true, id: 9 });
+            const wait = () => new Promise((_, reject) => init.signal.addEventListener('abort',
+                () => reject(new DOMException('timer', 'AbortError')), { once: true }));
+            return body ? { ok: true, status: 200, json: wait } : wait();
+        }, { timeouts: { request: 15 } });
+        await assert.rejects(client.checkUpload(digest), { kind: 'timeout' });
+        assert.equal((await client.submit(upload)).id, 9);
+        assert.deepEqual(calls.map(c => c.init.method || 'GET'), ['GET', 'GET', 'POST']);
+        assert.equal(calls[2].init.headers['X-Content-Sha256'], undefined);
+    }
+});
+
+test('R3-C4 二进制读取、已有快照的分页及已发送的 POST 中止，不降级、不重试', async () => {
+    const abort = new DOMException('cancelled', 'AbortError');
+    const cancelled = e => e.kind === 'cancelled' && e.cause === abort;
+    const { client, calls } = fixture(({ path, init }, n) => {
+        if (n === 1) return json(page);
+        if (path.startsWith('/api/songs')) throw abort;
+        if (path.startsWith('/api/download')) return { ok: true, status: 200, async arrayBuffer() { throw abort; } };
+        if (init.method === 'POST') return { ok: true, status: 200, async json() { throw abort; } };
+        return json({ ok: true, exists: false });
+    });
+    const cached = await client.page();
+    let hit;
+    await assert.rejects(client.page({}, { onCached: data => { hit = data; } }), cancelled);
+    assert.deepEqual(hit, cached);
+    await assert.rejects(client.download(42), cancelled);
+    await assert.rejects(client.submit(upload), cancelled);
+    assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
+});
+
+test('R3-C4 本地摘要操作明确中止时不开始预检或上传', async () => {
+    const abort = new DOMException('cancelled', 'AbortError');
+    const source = readFileSync(require.resolve('../src/library-client.js'), 'utf8');
+    const lib = runInNewContext(source + '\nCBNoteLibrary', { setTimeout, clearTimeout, Uint8Array,
+        crypto: { subtle: { async digest() { throw abort; } } } });
+    const { client, calls } = fixture(() => json({ ok: true }), {}, lib);
+    await assert.rejects(client.submit(upload), e => e.kind === 'cancelled' && e.cause === abort);
+    assert.equal(calls.length, 0);
+});
+
 test('R3-C1 未知 409 不误报重复，预检不可用、断网或超时仍按原策略只尝试一次 POST', async () => {
     const conflict = () => Response.json({ ok: false, error: { code: 'NOT_DUPLICATE' } }, { status: 409 });
     await assert.rejects(fixture(conflict).client.checkUpload(digest),

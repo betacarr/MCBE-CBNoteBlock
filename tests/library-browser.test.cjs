@@ -939,6 +939,64 @@ for (const file of ['dev.html', 'index.html']) {
         assert.deepEqual(await readDraft(page), draft);
     });
 
+    for (const stage of ['fetch', 'json']) {
+        test(file + ' R3-C4 预检 ' + stage + ' 原生中止时零 POST，保留草稿并允许重试', async t => {
+            const { page, calls } = await open(t, file);
+            await importFile(page);
+            const draft = ['Title-A', '2', '3', 'credit-A'];
+            await fillDraft(page, draft);
+            const a = await download(page, 'cbnd');
+            await page.evaluate(stage => {
+                const send = window.fetch;
+                window.fetch = async function(url, options) {
+                    if (new URL(url).pathname !== '/api/upload/check') return send.call(this, url, options);
+                    window.fetch = send;
+                    observed.aborted = stage;
+                    const abort = new DOMException('Mock cancelled request', 'AbortError');
+                    if (stage === 'fetch') throw abort;
+                    return { ok: true, status: 200, async json() { throw abort; } };
+                };
+            }, stage);
+            await page.click('#apiUploadBtn');
+            await page.waitForSelector('#apiUploadBtn:enabled');
+            assert.equal(await page.evaluate(() => observed.aborted), stage);
+            assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+            assert.match(await page.textContent('#apiUploadStatus'), /取消.*未发送文件/);
+            assert.deepEqual(await readDraft(page), draft);
+            await page.click('#apiUploadBtn');
+            await waitText(page, '#apiUploadStatus', '待审核编号 123');
+            const posts = calls.filter(c => c.method === 'POST');
+            assert.equal(posts.length, 1);
+            assert.deepEqual(Object.fromEntries(posts[0].query),
+                { name: 'Title-A.cbnd', sourceType: '2', licenseType: '3', source: 'credit-A' });
+            assert.deepEqual(posts[0].bytes, a.buffer);
+        });
+    }
+
+    test(file + ' R3-C4 已发送 POST 后读取回执中止，提示收件状态未知且不自动重试', async t => {
+        const { page, calls } = await open(t, file);
+        await importFile(page);
+        const draft = ['Title-A', '2', '3', 'credit-A'];
+        await fillDraft(page, draft);
+        await page.evaluate(() => {
+            const send = window.fetch;
+            window.fetch = async function(url, options) {
+                const response = await send.call(this, url, options);
+                if (new URL(url).pathname === '/api/upload') {
+                    response.json = async () => { throw new DOMException('Mock receipt aborted', 'AbortError'); };
+                }
+                return response;
+            };
+        });
+        await page.click('#apiUploadBtn');
+        await page.waitForSelector('#apiUploadBtn:enabled');
+        assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+        const message = await page.textContent('#apiUploadStatus');
+        assert.match(message, /无法确认/);
+        assert.doesNotMatch(message, /未发送文件/);
+        assert.deepEqual(await readDraft(page), draft);
+    });
+
     for (const [group, cases] of [
         ['默认投稿名和下载名一致，空标题回退保留点号', [
             ['A.mix.mid', 'A.mix', null, 'A.mix.cbnd'],

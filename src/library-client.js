@@ -33,6 +33,10 @@ const CBNoteLibrary = (() => {
     function cancelled(signal) {
         if (signal && signal.aborted) throw new LibraryError('cancelled');
     }
+    // fetch 或响应流可能自行中止，此时调用方的 signal 仍然有效。
+    function rethrowAbort(cause, status) {
+        if (cause && cause.name === 'AbortError') throw new LibraryError('cancelled', { status, cause });
+    }
     function isCount(value) {
         return Number.isSafeInteger(value) && value >= 0;
     }
@@ -75,6 +79,7 @@ const CBNoteLibrary = (() => {
         try {
             body = await response.json();
         } catch (cause) {
+            rethrowAbort(cause, status);
             // 成功响应的流中断与 JSON 语法错误分别处理。HTTP 失败仍保留原状态码。
             if (response.ok) {
                 const kind = cause instanceof TypeError ? 'network' : 'invalid';
@@ -105,17 +110,20 @@ const CBNoteLibrary = (() => {
             let timer, abort;
             const stop = new Promise((_, reject) => {
                 abort = kind => {
+                    // 先确定超时或主动取消的原因，再中止传输。底层 AbortError 不覆盖超时。
                     reject(new LibraryError(kind));
                     if (controller) controller.abort();
                 };
                 timer = setTimeout(() => abort('timeout'), timeout);
             });
             const read = async () => {
+                let response;
                 try {
-                    const response = await send(baseUrl + path, init);
+                    response = await send(baseUrl + path, init);
                     return await readResponse(response, binary);
                 } catch (cause) {
                     if (cause instanceof LibraryError) throw cause;
+                    rethrowAbort(cause, response && response.status);
                     throw new LibraryError('network', { cause });
                 }
             };
@@ -486,6 +494,7 @@ const CBNoteLibrary = (() => {
                     if (result.exists) return { duplicate: true, ...result };
                 } catch (error) {
                     if (error.kind === 'cancelled') throw error;
+                    rethrowAbort(error); // 本地摘要操作不经过传输层。
                     if (error.kind !== 'http') digest = null;
                 }
                 cancelled(signal);

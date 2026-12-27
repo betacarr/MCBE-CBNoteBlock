@@ -65,7 +65,8 @@ search('#42').catch(console.error)
 
 ### 错误、取消与过期结果
 
-- 捕获 `LibraryError` 后按 `kind` 处理。`http` 为 HTTP 非成功，`api` 为 JSON 声明失败，`invalid` 为无法解析或结构不符，`validation` 为本地输入校验，`network` 为传输失败，`timeout` 为超时，`cancelled` 为取消或过期。可选的 `status, code, serverMessage, detail, cause` 保留诊断信息。订阅方按错误类型和协议码选择文案。本地中止或过期结果静默处理，服务端明确取消预检时提示用户。
+- 捕获 `LibraryError` 后按 `kind` 处理。`http` 为 HTTP 非成功，`api` 为 JSON 声明失败，`invalid` 为无法解析或结构不符，`validation` 为本地输入校验，`network` 为传输失败，`timeout` 为超时，`cancelled` 为取消或过期。可选的 `status, code, serverMessage, detail, cause` 保留诊断信息。订阅方按错误类型和协议码选择文案。已过期的结果静默丢弃。当前稿件预检中止时提示用户并保留草稿。
+- `fetch`、`response.json()` 或 `response.arrayBuffer()` 抛出名为 `AbortError` 的异常时，返回 `kind: 'cancelled'`。原始异常保存在 `cause`，收到响应头后还保留 `status`。判断依据是异常名称，普通网络错误消息中的文字不影响分类。超时先于底层中止生效，仍按 `timeout` 处理。
 - 同一客户端中，URL 和校验头都相同的并发 GET 共用一次传输。订阅者独立取消，最后一个订阅者离开时立即移除这次传输并中止请求。关闭后立即重开可以重新请求。超时覆盖正文读取，取消不会触发离线回退。
 - 每个视图持有自己的 `createLatest()`。在新输入开始防抖、关闭弹窗或卸载时调用 `latest.cancel()`。在 `await latest.run(...)` 成功后提交最终结果，忽略 `cancelled`。没有 AbortController 时仍有超时与视图层的过期结果保护。
 - 同一实例或同一脚本中共用同一个 storage 对象的实例，会按发起顺序跟踪在途分页。较新的有效结果确认同页或改变页数时，冲突的迟到请求按 `cancelled` 处理。正常并行读取不同页不会互相取消。不同 API 地址和查询条件独立。
@@ -108,10 +109,11 @@ async function simulateDuplicate(bytes) {
 | --- | --- |
 | 确认重复 | `checkUpload()` 返回 `exists:true`，`submit()` 返回 `duplicate:true`，按 `where` 区分审核中和已入库 |
 | 服务端明确取消预检 | 两个方法都抛出 `LibraryError`，`kind === 'cancelled'` 且 `code === 'CLIENT_ABORTED'`。保留 HTTP 状态及原始 `cause`，显示文件尚未发送，允许手动重试 |
+| 原生中止 | 摘要操作、预检请求或预检正文读取抛出 `AbortError` 时，`submit()` 抛出 `kind === 'cancelled'`，保留 `cause`，不设置服务端业务码。即使调用方未传信号或信号仍有效也停止投稿 |
 | 调用方中止 | `kind === 'cancelled'` 且没有上述业务码。预检中止后不进入上传，过期回调不修改当前表单 |
 | 预检不可用 | 单独调用 `checkUpload()` 会报告相应的 `http`、`network`、`timeout` 等错误。`submit()` 沿用尽力预检策略，不凭 HTTP 409 猜测重复 |
 
-以上取消与重复情形都不会调用 `onUploading`。页面保留草稿，在 `finally` 中恢复按钮，下一次手动点击重新预检。
+预检取消与重复都不会调用 `onUploading`。页面保留草稿，在 `finally` 中恢复按钮，下一次手动点击重新预检。Studio 可在每次提交开始时将上传标记设为 `false`，在 `onUploading` 通过文件校验后设为 `true`。标记仍为 `false` 的取消表示文件尚未发送。进入上传阶段后若请求或回执中止，收件状态未知，先核对投稿状态，避免自动重传。
 
 成功导入本地文件时，页面先清除旧来源和许可，再将稿件绑定到本次导入的原始 `ArrayBuffer`。同名文件也按缓冲区对象区分。提交时先校验稿件所属文件，再取当前文件标识、表单原值和 `apiBuildCBNDBytes()` 的结果。预检与 POST 之间通过 `onUploading` 再核对文件，换曲后停止旧提交。POST 已发出时无法保证服务端撤销，页面忽略换曲前的旧回执。同一文件成功后仅当名称、来源类型、许可和来源文本都未改变时才清理许可与来源，避免覆盖新草稿。
 

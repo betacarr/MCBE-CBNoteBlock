@@ -6737,6 +6737,7 @@ async function apiUploadCurrentSong(){
         statusEl.textContent=text;
     }
     const warning='var(--text-warning,#e0a80d)';
+    let uploading=false;
     btn.disabled=true;
     try{
         setStatus(t("6b7b"));
@@ -6755,6 +6756,7 @@ async function apiUploadCurrentSong(){
             rights:apiRights,
             onUploading(){
                 if(file!==currentFileArrayBuffer)throw new CBNoteLibrary.LibraryError('cancelled');
+                uploading=true;
                 setStatus(t("24c3",{kb:Math.round(bytes.length/1024)}));
             }
         });
@@ -6785,8 +6787,12 @@ async function apiUploadCurrentSong(){
     }catch(e){
         if(file!==currentFileArrayBuffer)return;
         if(e.kind==='cancelled'){
-            if(e.code!=='CLIENT_ABORTED')return;
-            const message={
+            const message=uploading?{
+                'zh-CN':'上传中断，无法确认服务端是否已收到文件。请先核对投稿状态。',
+                'zh-TW':'上傳中斷，無法確認伺服器是否已收到檔案。請先確認投稿狀態。',
+                en:'Upload interrupted. The server may have received the file. Check the submission status before retrying.',
+                ja:'アップロードが中断されました。ファイルが届いたか確認できません。再試行の前に投稿状況を確認してください。'
+            }[LANG]:{
                 'zh-CN':'投稿预检已取消，未发送文件。请重试。',
                 'zh-TW':'投稿預檢已取消，未傳送檔案。請重試。',
                 en:'The submission check was cancelled. No file was sent. Please try again.',
