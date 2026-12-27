@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /MCBE-CBNoteBlock/
+
+Sitemap: https://betacarr.github.io/MCBE-CBNoteBlock/sitemap.xml
