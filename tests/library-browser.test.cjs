@@ -507,6 +507,65 @@ for (const file of ['dev.html', 'index.html']) {
         assert.deepEqual(calls.filter(c => c.path === '/api/search').map(c => c.query.get('page')), ['1', '1']);
     });
 
+    for (const [format, http, fields, hint] of [
+        ['嵌套取消码', 400, { error: { code: 'CLIENT_ABORTED' } }, /取消/],
+        ['顶层重复码', 409, { code: 'DUPLICATE_IN_REVIEW' }, /正在等管理员审核/],
+        ['字符串重复码', 409, { error: 'DUPLICATE_IN_REVIEW' }, /正在等管理员审核/]
+    ]) {
+        test(file + ' R3-C1 预检' + format + '不发送文件，保留草稿、恢复按钮并可手动重试', async t => {
+            let checks = 0;
+            const { page, calls } = await open(t, file, call => {
+                if (call.path === '/api/upload/check' && ++checks === 1) {
+                    return { http, json: { ok: false, ...fields } };
+                }
+            });
+            await importFile(page);
+            const draft = ['保留稿件', '2', '6', '完整来源'];
+            await fillDraft(page, draft);
+            await page.click('#apiUploadBtn');
+            await page.waitForSelector('#apiUploadBtn:enabled');
+            const posts = () => calls.filter(c => c.method === 'POST');
+            assert.equal(checks, 1);
+            assert.equal(posts().length, 0);
+            assert.match(await page.textContent('#apiUploadStatus'), hint);
+            assert.deepEqual(await readDraft(page), draft);
+            await page.click('#apiUploadBtn');
+            await waitText(page, '#apiUploadStatus', '待审核编号 123');
+            assert.equal(checks, 2);
+            assert.equal(posts().length, 1);
+            assert.deepEqual(Object.fromEntries(posts()[0].query),
+                { name: '保留稿件.cbnd', sourceType: '2', licenseType: '6', source: '完整来源' });
+        });
+    }
+
+    test(file + ' R3-C1 服务端取消预检时按界面语言说明未发送文件，和 POST 失败分开显示', async t => {
+        let cancelled = true;
+        const { page, calls } = await open(t, file, call => {
+            if ((cancelled && call.path === '/api/upload/check') || call.path === '/api/upload') {
+                return { http: 400, json: { ok: false, error: { code: 'CLIENT_ABORTED' } } };
+            }
+        });
+        await importFile(page);
+        const draft = ['待提交', '2', '6', '测试来源'];
+        await fillDraft(page, draft);
+        for (const [lang, hint] of [['en', /No file was sent/], ['zh-TW', /未傳送檔案/],
+            ['ja', /ファイルは送信されていません/], ['zh-CN', /未发送文件/]]) {
+            await changeLanguage(page, lang);
+            await page.click('#apiUploadBtn');
+            await page.waitForSelector('#apiUploadBtn:enabled');
+            assert.match(await page.textContent('#apiUploadStatus'), hint);
+            assert.deepEqual(await readDraft(page), draft);
+        }
+        assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+        cancelled = false;
+        await page.click('#apiUploadBtn');
+        await page.waitForSelector('#apiUploadBtn:enabled');
+        assert.match(await page.textContent('#apiUploadStatus'), /上传失败/);
+        assert.doesNotMatch(await page.textContent('#apiUploadStatus'), /未发送文件/);
+        assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+        assert.deepEqual(await readDraft(page), draft);
+    });
+
     test(file + ' 同曲投稿期间编辑下一份草稿，已发出的 POST 成功后不能清空编辑', async t => {
         const pending = gate();
         const { page, calls } = await open(t, file, async call => {

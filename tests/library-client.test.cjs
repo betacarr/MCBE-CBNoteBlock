@@ -329,6 +329,83 @@ test('预检即使通过 HTTP 错误报告重复，也不会继续 POST', async 
     }
 });
 
+for (const [format, status, fields, code] of [
+    ['嵌套取消码', 400, { error: { code: 'CLIENT_ABORTED' } }, 'CLIENT_ABORTED'],
+    ['顶层重复码', 409, { code: 'DUPLICATE_IN_REVIEW' }, 'DUPLICATE_IN_REVIEW'],
+    ['字符串重复码', 409, { error: 'DUPLICATE_IN_REVIEW' }, 'DUPLICATE_IN_REVIEW']
+]) {
+    test('R3-C1 预检' + format + '不触发上传，允许下一次手动重试', async () => {
+        let sending = 0;
+        const { client, calls } = fixture(({ init }, n) => {
+            if (n === 1) return Response.json({ ok: false, ...fields }, { status });
+            return json(init.method === 'POST' ? { ok: true, id: 8 } : { ok: true, exists: false });
+        });
+        const submit = () => client.submit(upload, { onUploading() { sending++; } });
+        const outcome = await submit().catch(error => error);
+        assert.equal(calls.filter(c => c.init.method === 'POST').length, 0);
+        assert.equal(sending, 0);
+        assert.deepEqual(calls.map(c => c.path), ['/api/upload/check?sha256=' + digest]);
+        if (code === 'CLIENT_ABORTED') {
+            assert.ok(outcome instanceof library.LibraryError);
+            assert.equal(outcome.status, status);
+            assert.equal(outcome.code, code);
+            assert.equal(outcome.kind, 'cancelled');
+            assert.equal(outcome.cause.kind, 'http');
+        } else {
+            assert.deepEqual(outcome, { duplicate: true, exists: true, where: 'review', message: code });
+        }
+        assert.equal((await submit()).id, 8);
+        assert.equal(sending, 1);
+        assert.deepEqual(calls.map(c => c.init.method || 'GET'), ['GET', 'GET', 'POST']);
+    });
+}
+
+test('R3-C1 预检按精确业务码区分取消、已入库和审核中重复，兼容 HTTP 成功的失败正文', async () => {
+    for (const [fields, code, where] of [
+        [{ error: { message: 'CLIENT_ABORTED' } }, 'CLIENT_ABORTED'],
+        [{ code: 'CLIENT_ABORTED' }, 'CLIENT_ABORTED'],
+        [{ error: 'CLIENT_ABORTED' }, 'CLIENT_ABORTED'],
+        [{ error: { code: 'DUPLICATE' } }, 'DUPLICATE', 'library'],
+        [{ error: { message: 'DUPLICATE_IN_REVIEW' } }, 'DUPLICATE_IN_REVIEW', 'review'],
+        [{ code: 'DUPLICATE_IN_LIBRARY' }, 'DUPLICATE_IN_LIBRARY', 'library'],
+        [{ error: 'DUPLICATE_IN_LIBRARY' }, 'DUPLICATE_IN_LIBRARY', 'library']
+    ]) {
+        const { client, calls } = fixture(() => json({ ok: false, ...fields }));
+        if (where) {
+            assert.deepEqual(await client.submit(upload), { duplicate: true, exists: true, where, message: code });
+        } else {
+            await assert.rejects(client.submit(upload), error =>
+                error.kind === 'cancelled' && error.status === 200 && error.code === code && error.cause.kind === 'api');
+        }
+        assert.equal(calls.length, 1);
+    }
+});
+
+test('R3-C1 未知 409 不误报重复，预检不可用、断网或超时仍按原策略只尝试一次 POST', async () => {
+    const conflict = () => Response.json({ ok: false, error: { code: 'NOT_DUPLICATE' } }, { status: 409 });
+    await assert.rejects(fixture(conflict).client.checkUpload(digest),
+        { kind: 'http', status: 409, code: 'NOT_DUPLICATE' });
+    for (const [respond, header] of [
+        [conflict, digest],
+        [() => new Response('unavailable', { status: 503 }), digest],
+        [offline, undefined],
+        [() => new Promise(() => {}), undefined]
+    ]) {
+        const { client, calls } = fixture((_, n) => n === 1 ? respond() : json({ ok: true, id: 9 }),
+            { timeouts: { request: 15 } });
+        assert.equal((await client.submit(upload)).id, 9);
+        assert.deepEqual(calls.map(c => c.init.method || 'GET'), ['GET', 'POST']);
+        assert.equal(calls[1].init.headers['X-Content-Sha256'], header);
+    }
+});
+
+test('R3-C1 文件 POST 已发出时的 CLIENT_ABORTED 保留 HTTP 错误，不重发也不误报预检取消', async () => {
+    const { client, calls } = fixture((_, n) => n === 1 ? json({ ok: true, exists: false })
+        : Response.json({ ok: false, error: { code: 'CLIENT_ABORTED' } }, { status: 400 }));
+    await assert.rejects(client.submit(upload), { kind: 'http', status: 400, code: 'CLIENT_ABORTED' });
+    assert.deepEqual(calls.map(c => c.init.method || 'GET'), ['GET', 'POST']);
+});
+
 test('列表缩短导致页码失效后，不能再回退到那一页的旧数据', async () => {
     const storage = memoryStorage();
     const { client } = fixture((_, n) => {

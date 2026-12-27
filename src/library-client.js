@@ -82,9 +82,13 @@ const CBNoteLibrary = (() => {
             }
         }
         if (!response.ok || (body && body.ok === false)) {
-            const error = isRecord(body && body.error) ? body.error : {};
+            const envelope = isRecord(body) ? body : {};
+            const error = isRecord(envelope.error) ? envelope.error : {};
+            // 保留嵌套错误字段，兼容顶层 code 和字符串形式的 error。
             throw new LibraryError(response.ok ? 'api' : 'http', {
-                status, code: error.code, message: error.message, detail: error.detail
+                status, code: error.code ?? envelope.code,
+                message: error.message ?? (typeof envelope.error === 'string' ? envelope.error : undefined),
+                detail: error.detail
             });
         }
         expect(isRecord(body) && body.ok === true);
@@ -447,9 +451,15 @@ const CBNoteLibrary = (() => {
             try {
                 body = await json('/api/upload/check?sha256=' + sha256, { signal });
             } catch (error) {
-                // 明确的重复错误同样是预检结论，不能当成服务不可用而继续上传。
+                // 服务端明确取消时复用取消路径。保留业务码和原始错误，以区别于本地中止。
+                const fields = [error.code, error.serverMessage];
+                if (fields.includes('CLIENT_ABORTED')) {
+                    throw new LibraryError('cancelled', {
+                        code: 'CLIENT_ABORTED', status: error.status, detail: error.detail, cause: error
+                    });
+                }
                 const codes = ['DUPLICATE', 'DUPLICATE_IN_LIBRARY', 'DUPLICATE_IN_REVIEW'];
-                const message = [error.code, error.serverMessage].find(value => codes.includes(value));
+                const message = fields.find(value => codes.includes(value));
                 if (!message) throw error;
                 return { exists: true, where: message === 'DUPLICATE_IN_REVIEW' ? 'review' : 'library', message };
             }

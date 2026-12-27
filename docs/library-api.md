@@ -65,7 +65,19 @@
 4. 在本地对实际 CBND 字节算 SHA-256。预检 `exists:true` 时不传文件，`where:"review"` 区分审核中重复，其余按 `message` 或已入库重复显示。原版预检发生异常时可不带摘要继续提交，预检 HTTP 失败时可能仍保留摘要。服务端仍须独立查重。
 5. POST 正文为 CBND 原始字节，`Content-Type: application/octet-stream`，有摘要时附 `X-Content-Sha256`。成功示例为 `{"ok":true,"status":"pending","id":12,"name":"测试脉冲","quota":{"remaining":2,"maxPerHour":3}}`。`pending` 显示审核编号，其他成功状态按已发布处理。原页面用本机时间估算距下一整点的倒计时。实际读取的余量来自上传响应。README 提及按 IP 每小时限额，具体执行细节需服务端确认。
 
-当前客户端也识别预检失败响应中的 `DUPLICATE`、`DUPLICATE_IN_REVIEW`、`DUPLICATE_IN_LIBRARY`，在 `error.code` 或 `error.message` 命中时停止，避免把明确的查重结论当作预检服务不可用。页面在点击时固定投稿名称、来源、许可和文件字节，后续编辑留给下一次提交。以上处理不增加任何请求字段。
+#### 当前客户端的预检分支
+
+`GET /api/upload/check` 沿用 `exists` 及嵌套的 `error.code`、`error.message`。本分支额外兼容失败正文中的顶层 `code` 和字符串 `error`。以下示例均来自离线模拟，不能据此推断生产服务一定使用这些变体。
+
+| 模拟响应 | 客户端处理 | 文件 POST 次数 |
+| --- | --- | ---: |
+| HTTP 400，`{"ok":false,"error":{"code":"CLIENT_ABORTED"}}` | 预检已取消，提示用户可重试 | 0 |
+| HTTP 409，`{"ok":false,"code":"DUPLICATE_IN_REVIEW"}` | 已在审核队列 | 0 |
+| HTTP 409，`{"ok":false,"error":"DUPLICATE_IN_REVIEW"}` | 已在审核队列 | 0 |
+
+- 仅精确匹配业务码。除上表外，`DUPLICATE_IN_LIBRARY` 和 `DUPLICATE` 也阻止上传。单凭 HTTP 409 或未知码无法判定重复。HTTP 成功且正文为 `ok:false` 时同样识别这些业务码。
+- 保留原版的预检降级。其他 HTTP 失败可携带已算出的摘要继续尝试一次，网络中断或预检超时可不带摘要尝试一次。服务端仍须执行查重和配额校验。客户端不会自动重试文件 POST。
+- 页面在点击时固定投稿名称、来源、许可和文件字节，后续编辑留给下一次提交。这些处理不增加任何请求字段。
 
 ### 分享与公告
 

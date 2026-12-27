@@ -6716,7 +6716,19 @@ async function apiUploadCurrentSong(){
         const current=apiReadUploadDraft();
         if(Object.keys(draft).every(key=>draft[key]===current[key]))apiResetRights();
     }catch(e){
-        if(file!==currentFileArrayBuffer||e.kind==='cancelled')return;
+        if(file!==currentFileArrayBuffer)return;
+        if(e.kind==='cancelled'){
+            if(e.code!=='CLIENT_ABORTED')return;
+            const message={
+                'zh-CN':'投稿预检已取消，未发送文件。请重试。',
+                'zh-TW':'投稿預檢已取消，未傳送檔案。請重試。',
+                en:'The submission check was cancelled. No file was sent. Please try again.',
+                ja:'投稿前の確認がキャンセルされました。ファイルは送信されていません。もう一度お試しください。'
+            }[LANG];
+            setStatus(message,warning);
+            showToast(message,'warn');
+            return;
+        }
         const reason=apiErrorMessage(e);
         const shown=e.kind==='validation'?reason:t("e9f8",{reason});
         setStatus(shown,'var(--text-error)');
